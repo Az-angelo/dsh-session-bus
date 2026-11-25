@@ -1,7 +1,9 @@
 // 会话互通 · 浏览器半边：右栏「会话互通」标签页 + 编辑器上方的一个入口按钮。
 // 纯 JS + React.createElement（模板不允许 JSX，也不允许 import 宿主组件）。
 window.__ModuleLoader__.load({
-  id: 'dsh-session-bus',
+  // ⚠️ 必须与 package.json 的 name 完全一致：改包名（例如为了发 npm 加 scope）时
+  // 这里不改，客户端半边会静默不挂载（2026-11-25 踩过：面板和按钮整晚消失）。
+  id: '@ruoy/dsh-session-bus',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -438,6 +440,8 @@ window.__ModuleLoader__.load({
     let busCtx = null
 
     return {
+      // 用整晚验证过的扁平数组写法：本版本客户端加载器不认 {required,optional} 对象形式，
+      // 一旦写成对象，整个客户端半边会加载失败（表现为按钮和面板都不见了）。
       inject: ['slots', 'layout', 'sidebarRight', 'sidebarRightTabs', 'locale'],
       apply(ctx) {
         busCtx = ctx

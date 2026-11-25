@@ -280,3 +280,27 @@ test('supervisionSummary 给出可读的一行', () => {
   assert.match(line, /1m30s/)
   assert.match(line, /report/)
 })
+
+// ---- 打包一致性（2026-11-25 事故回归） -------------------------------------
+// 事故：为了发 npm 把包名从 dsh-session-bus 改成 @ruoy/dsh-session-bus，
+// 但 panel.js 里 __ModuleLoader__.load({ id }) 没跟着改——宿主按包名认模块，
+// id 对不上就静默不挂载：npm 上那一版所有人装了都没有面板，且没有任何报错。
+test('panel.js 的模块 id 必须与 package.json 的 name 完全一致', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  const panel = readFileSync(new URL('../panel.js', import.meta.url), 'utf8')
+  const match = /__ModuleLoader__\.load\(\s*\{[^}]*?\bid:\s*'([^']+)'/.exec(panel)
+  assert.ok(match, 'panel.js 里找不到 __ModuleLoader__.load({ id })')
+  assert.equal(match[1], manifest.name,
+    `模块 id (${match[1]}) 与包名 (${manifest.name}) 不一致：宿主不会挂载这个客户端半边`)
+})
+
+test('package.json 声明了客户端入口，且文件存在', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  const client = manifest.dsh?.client
+  assert.ok(client, 'package.json 缺少 dsh.client（浏览器半边不会被下发）')
+  const entry = client.entry ?? manifest.exports?.['./client']
+  assert.ok(entry, 'dsh.client 没有入口')
+  const rel = String(entry).replace(/^\.\//, '')
+  assert.doesNotThrow(() => readFileSync(new URL(`../${rel}`, import.meta.url)),
+    `客户端入口 ${rel} 不存在`)
+})
