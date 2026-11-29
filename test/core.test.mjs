@@ -7,10 +7,17 @@ import {
   dailyCount,
   detectSupervisionSignals,
   digestEvents,
+  GRANT_LIMITS,
+  grantRemainingMs,
+  isAbsoluteDir,
+  isApproved,
+  isGrantActive,
   migrateStore,
   normalizeCreateRequest,
+  normalizePermissionRequest,
   normalizeSupervise,
   pendingApprovalsFromEvents,
+  permissionGrantSummary,
   rateLimitRemaining,
   relayText,
   resolveDailyLimit,
@@ -353,6 +360,15 @@ test('migrateStore：v1 旧库升到 v2，并补齐 tasks/creates/settings', () 
   assert.deepEqual(store.tasks, [])
   assert.deepEqual(store.creates, [])
   assert.deepEqual(store.settings, {})
+  assert.deepEqual(store.grants, [])
+})
+
+test('migrateStore：v2 库升到 v3 时补 grants，已有数据原样保留', () => {
+  const v2 = { version: 2, messages: [], audit: [], tasks: [{ id: 't1' }], creates: [{ ts: 1 }], settings: { createEnabled: true } }
+  const store = migrateStore(v2)
+  assert.equal(store.version, STORE_VERSION)
+  assert.deepEqual(store.tasks, [{ id: 't1' }])
+  assert.deepEqual(store.grants, [])
 })
 
 test('migrateStore：缺 version 的库按 v1 处理，不丢消息', () => {
@@ -558,4 +574,76 @@ test('index.js 注册了 sessions_create / sessions_tasks', () => {
   assert.match(source, /name: 'sessions_tasks'/)
   // 默认关：DEFAULTS 里 createEnabled 必须是 false（用户没显式开之前不许自己建会话）
   assert.match(source, /createEnabled: false/)
+})
+
+// ---- S1-附加：权限申请（三档）--------------------------------------
+test('normalizePermissionRequest：action 白名单，默认 list', () => {
+  assert.deepEqual(normalizePermissionRequest({}).value, { action: 'list' })
+  assert.match(normalizePermissionRequest({ action: 'sudo' }).error, /action 只能是/)
+})
+
+test('normalizePermissionRequest：只要动手就必须带 why', () => {
+  for (const action of ['grant-dir', 'grant-ask', 'revoke', 'confirm']) {
+    assert.match(normalizePermissionRequest({ action }).error, /why 必填/, `${action} 应该要求 why`)
+  }
+  assert.equal(normalizePermissionRequest({ action: 'confirm', why: 'x' }).error, undefined)
+})
+
+test('normalizePermissionRequest：grant-dir 的目录必须绝对、TTL 夹在 1..120', () => {
+  const base = { action: 'grant-dir', session: 'abc', why: '要写这个目录' }
+  assert.match(normalizePermissionRequest({ ...base, dir: 'relative\\path' }).error, /绝对路径/)
+  const ok = normalizePermissionRequest({ ...base, dir: 'D:\\work\\out' })
+  assert.equal(ok.value.dir, 'D:\\work\\out')
+  assert.equal(ok.value.ttlMinutes, 30)
+  assert.equal(normalizePermissionRequest({ ...base, dir: 'D:\\x', ttlMinutes: 999 }).value.ttlMinutes, 120)
+  assert.equal(normalizePermissionRequest({ ...base, dir: 'D:\\x', ttlMinutes: -1 }).error !== undefined, true)
+})
+
+test('normalizePermissionRequest：grant-* 要 session，revoke 要 id', () => {
+  assert.match(normalizePermissionRequest({ action: 'grant-ask', why: 'x' }).error, /需要 session/)
+  assert.match(normalizePermissionRequest({ action: 'revoke', why: 'x' }).error, /需要 id/)
+  assert.equal(normalizePermissionRequest({ action: 'revoke', why: 'x', id: 'grant-1' }).value.grantId, 'grant-1')
+})
+
+test('isAbsoluteDir：认盘符 / UNC / POSIX，拒相对路径与空值', () => {
+  assert.equal(isAbsoluteDir('C:\\a'), true)
+  assert.equal(isAbsoluteDir('d:/a/b'), true)
+  assert.equal(isAbsoluteDir('\\\\server\\share'), true)
+  assert.equal(isAbsoluteDir('/usr/local'), true)
+  assert.equal(isAbsoluteDir('a\\b'), false)
+  assert.equal(isAbsoluteDir(''), false)
+})
+
+test('isApproved：只有 allowed-once 算批准（rejected/cancelled/unavailable 一律不算）', () => {
+  assert.equal(isApproved('allowed-once'), true)
+  for (const outcome of ['rejected', 'cancelled', 'unavailable', undefined, 'allowed-always']) {
+    assert.equal(isApproved(outcome), false, `${outcome} 不应被当成批准`)
+  }
+})
+
+test('授权到期判定与摘要：TTL 到了就不算 active，长期授权不过期', () => {
+  const now = 1_000_000
+  const ttl = { id: 'grant-1', kind: 'dir', sessionId: 'session-abcdefgh', dir: 'D:\\x', status: 'active', expiresAt: now + 60_000 }
+  assert.equal(isGrantActive(ttl, now), true)
+  assert.equal(grantRemainingMs(ttl, now), 60_000)
+  assert.equal(isGrantActive(ttl, now + 60_000), false)
+  const forever = { id: 'grant-2', kind: 'ask', sessionId: 's', policy: 'ask', status: 'active' }
+  assert.equal(isGrantActive(forever, now + 10 ** 9), true)
+  assert.equal(grantRemainingMs(forever, now), null)
+  assert.match(permissionGrantSummary(ttl, now), /目录授权/)
+  assert.match(permissionGrantSummary(ttl, now), /剩 1 分钟/)
+  assert.match(permissionGrantSummary({ ...ttl, status: 'revoked' }, now), /revoked/)
+})
+
+test('index.js：sessions_permission 真的走宿主审批，且不自己改沙箱模式', () => {
+  const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  assert.match(source, /name: 'sessions_permission'/)
+  // 必须调用宿主 approval.request（插件不代批）
+  assert.match(source, /approval\.request\(\{/)
+  // 目录授权走 registerWritableRoot
+  assert.match(source, /registerWritableRoot\(/)
+  // 只要 outcome 不是 allowed-once 就必须当没批准
+  assert.match(source, /allowed-once/)
+  // 不许出现「自动批准」或把策略设成 never 的写死逻辑
+  assert.ok(!/setPolicy\([^)]*'never'/.test(source), '不能把审批策略设成 never（等于自己关掉审批）')
 })

@@ -1,6 +1,6 @@
 {
   "name": "@ruoy/dsh-session-bus",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "private": false,
   "type": "module",
   "description": "会话互通：让同一 profile 内的会话互相查看、互相发消息、并监督目标是否跑偏；也能原生新建会话派活并自动回报（默认关闭、有每日上限）。Session bus for DeepSeek Harness: read other sessions, message them (queued or waking), supervise them with report/steer/guard, and create + dispatch to new sessions.",

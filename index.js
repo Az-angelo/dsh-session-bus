@@ -14,7 +14,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFil
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join, resolve as resolvePath } from 'node:path'
-import { advanceTask, clampText, dailyCount, detectSupervisionSignals, digestEvents, migrateStore, normalizeCreateRequest, normalizeSupervise, pendingApprovalsFromEvents, rateLimitRemaining, relayText, resolveDailyLimit, resolveSession, STORE_VERSION, supervisionSummary, TASK_TERMINAL, taskPromptText, taskReportText, taskSummary, threadId, titleFromEvents, unreadTotal, validateSend } from './lib/core.mjs'
+import { advanceTask, clampText, dailyCount, isApproved, detectSupervisionSignals, digestEvents, GRANT_LIMITS, grantRemainingMs, isGrantActive, migrateStore, normalizeCreateRequest, normalizePermissionRequest, normalizeSupervise, pendingApprovalsFromEvents, permissionGrantSummary, rateLimitRemaining, relayText, resolveDailyLimit, resolveSession, STORE_VERSION, supervisionSummary, TASK_TERMINAL, taskPromptText, taskReportText, taskSummary, threadId, titleFromEvents, unreadTotal, validateSend } from './lib/core.mjs'
 
 export const name = 'session-bus'
 // Cordis 要求：ctx.<service> 读取前必须在 inject 里声明；可选服务用 ctx.get('name') 读。
@@ -426,6 +426,7 @@ export function apply(ctx, config) {
       // 两段各自兜住异常：监督挂了不能连带派活台账停摆（反之亦然）
       try { supervisionTick() } catch (error) { ctx.logger?.warn?.(`session-bus: 监督轮询异常 ${String(error)}`) }
       try { taskTick() } catch (error) { ctx.logger?.warn?.(`session-bus: 派活台账轮询异常 ${String(error)}`) }
+      try { permissionTick() } catch (error) { ctx.logger?.warn?.(`session-bus: 权限台账轮询异常 ${String(error)}`) }
     }, 15_000)
     if (typeof timer.unref === 'function') timer.unref()
     return () => clearInterval(timer)
@@ -770,6 +771,272 @@ export function apply(ctx, config) {
     }
   }
 
+  // ---- 权限申请（S1-附加）----------------------------------------------
+  // 三档：L1 目录授权（最小权限、带 TTL）/ L2 审批开启 / L3 对话式确认。
+  // 铁律：必须带 why，且**每一档都真的走宿主 approval.request**——插件绝不代批。
+  // 宿主没有「把沙箱改成 danger-full-access」的写入口，所以这里不提供、也不假装提供这一档。
+
+  // 目录授权的撤销函数只在本次插件生命周期内有效：宿主的效果归属调用方 fiber，
+  // 插件一重载效果就被回收 → 台账里的旧授权用 epoch 标记成 stale，不装成还有效。
+  const grantsEpoch = randomUUID()
+  const grantDisposers = new Map()
+
+  /** 把一次申请交给宿主审批。返回单次批准的 outcome；除 allowed-once 都不算批准。 */
+  async function askUser({ agent, signal, title, detail, why }) {
+    const approval = ctx.get('approval')
+    if (approval === undefined || typeof approval.request !== 'function') {
+      return { outcome: 'unavailable', error: '本 profile 没有 approval 服务，无法向用户申请' }
+    }
+    const reason = detail ? `${title}\n${detail}\n理由：${why}` : `${title}\n理由：${why}`
+    try {
+      const outcome = await approval.request({
+        agent,
+        toolName: 'sessions_permission',
+        reason,
+        displayReason: { en: `${title} — reason: ${why}`, zh: `${title}。理由：${why}` },
+        ...(signal === undefined ? {} : { signal }),
+      })
+      return { outcome }
+    } catch (error) {
+      return { outcome: 'unavailable', error: errorText(error) }
+    }
+  }
+
+  function disposeGrant(grant) {
+    const undo = grantDisposers.get(grant.id)
+    if (typeof undo === 'function') {
+      try { undo() } catch (error) { ctx.logger?.warn?.(`session-bus: 撤销目录授权失败 ${grant.id}: ${errorText(error)}`) }
+    }
+    grantDisposers.delete(grant.id)
+  }
+
+  /** 15 秒一拍：到期撤销、会话没了就回收、插件重载后的旧授权标 stale。 */
+  function permissionTick() {
+    const now = nowMs()
+    let changed = false
+    for (const grant of store.grants) {
+      if (grant.status !== 'active') continue
+      if (grant.epoch !== grantsEpoch) {
+        grant.status = 'stale'
+        grant.endedAt = now
+        grant.note = '插件重载后失效（授权效果归调用方），需要重新申请'
+        changed = true
+        continue
+      }
+      const expiresAt = Number(grant.expiresAt)
+      if (Number.isFinite(expiresAt) && expiresAt <= now) {
+        disposeGrant(grant)
+        grant.status = 'expired'
+        grant.endedAt = now
+        audit('system', 'permission-expire', grant.sessionId, { grantId: grant.id, kind: grant.kind })
+        changed = true
+        continue
+      }
+      if (ctx.sessions.get(grant.sessionId) === undefined) {
+        disposeGrant(grant)
+        grant.status = 'orphaned'
+        grant.endedAt = now
+        grant.note = '目标会话已关闭'
+        changed = true
+      }
+    }
+    if (changed) saveStore(store)
+  }
+
+  function grantRow(grant, now) {
+    const remaining = grantRemainingMs(grant, now)
+    return {
+      id: grant.id,
+      kind: grant.kind,
+      sessionId: grant.sessionId,
+      dir: grant.dir ?? null,
+      policy: grant.policy ?? null,
+      expiresAt: grant.expiresAt ?? null,
+      remainingMinutes: remaining === null ? null : Math.ceil(remaining / 60000),
+      why: grant.why ?? '',
+      line: permissionGrantSummary(grant, now),
+    }
+  }
+
+  /** sessions_permission 的实现：list / grant-dir / grant-ask / revoke / confirm。 */
+  async function permissionAction({ args, exec }) {
+    const selfId = exec.agent?.session?.id
+    const check = normalizePermissionRequest(args)
+    if (check.error) return { ok: false, error: check.error }
+    const req = check.value
+    const now = nowMs()
+
+    if (req.action === 'list') {
+      const active = store.grants.filter((grant) => isGrantActive(grant, now))
+      const recent = [...store.grants].filter((grant) => grant.status !== 'active').slice(-5)
+      return {
+        ok: true,
+        count: active.length,
+        grants: active.map((grant) => grantRow(grant, now)),
+        recentlyEnded: recent.map((grant) => ({ id: grant.id, kind: grant.kind, status: grant.status, note: grant.note ?? '' })),
+        note: '目录授权只对 harness 文件工具生效（进程权限不变），到期自动撤销；插件重载会让它们在台账里变成 stale。',
+      }
+    }
+
+    if (req.action === 'confirm') {
+      const asked = await askUser({
+        agent: exec.agent,
+        signal: exec.signal,
+        title: '另一个动作需要你确认',
+        detail: req.what || '',
+        why: req.why,
+      })
+      audit(selfId, 'permission-confirm', null, { outcome: asked.outcome })
+      saveStore(store)
+      if (!isApproved(asked.outcome)) {
+        return {
+          ok: false,
+          outcome: asked.outcome,
+          ...(asked.error === undefined ? {} : { error: asked.error }),
+          hint: '用户没有批准：这个动作不要做，也不要换个说法再问一遍。',
+        }
+      }
+      return { ok: true, allowed: true, outcome: asked.outcome }
+    }
+
+    if (req.action === 'revoke') {
+      const grant = store.grants.find((row) => row.id === req.grantId)
+      if (grant === undefined) return { ok: false, error: `找不到授权 ${req.grantId}` }
+      if (grant.status !== 'active') return { ok: false, error: `这条授权已经 ${grant.status}，不用再撤` }
+      disposeGrant(grant)
+      let policyNote = ''
+      if (grant.kind === 'ask') {
+        const target = ctx.agents.get(grant.sessionId)
+        const approval = ctx.get('approval')
+        if (target !== undefined && typeof approval?.setPolicy === 'function') {
+          const restore = grant.previousPolicy ?? 'ask'
+          try { approval.setPolicy(target, restore) } catch (error) { policyNote = `策略回落失败：${errorText(error)}` }
+        } else {
+          policyNote = '目标会话不在线，策略覆盖暂时留在会话日志里（下次它跑起来仍按 ask 处理）'
+        }
+      }
+      grant.status = 'revoked'
+      grant.endedAt = nowMs()
+      audit(selfId, 'permission-revoke', grant.sessionId, { grantId: grant.id, kind: grant.kind })
+      saveStore(store)
+      return { ok: true, revoked: grant.id, kind: grant.kind, sessionId: grant.sessionId, ...(policyNote ? { note: policyNote } : {}) }
+    }
+
+    // 剩下三档先解析目标会话（grant-dir / grant-ask）
+    const rows = await allRows(exec.signal)
+    const resolved = resolveTargetRow(req.session, rows)
+    if (resolved.error) return { ok: false, error: resolved.error }
+    const target = resolved.row
+    const live = ctx.sessions.get(target.id)
+    const agent = ctx.agents.get(target.id)
+    if (live === undefined || agent === undefined) {
+      return { ok: false, error: `目标会话「${labelOf(target)}」不在线：权限只能对在线会话生效（离线时没有可改的对象）` }
+    }
+    const targetLabel = labelOf(target)
+
+    if (req.action === 'grant-ask') {
+      const approval = ctx.get('approval')
+      if (approval === undefined || typeof approval.setPolicy !== 'function') {
+        return { ok: false, error: '本 profile 没有 approval 服务，改不了审批策略' }
+      }
+      let previous
+      try { previous = approval.overrideOf?.(live) } catch { previous = undefined }
+      const asked = await askUser({
+        agent: exec.agent,
+        signal: exec.signal,
+        title: `给会话「${targetLabel}」打开审批确认`,
+        detail: '批准后，那个会话里每个需要授权的动作都会先问你（会话级，不动 profile 全局）。',
+        why: req.why,
+      })
+      if (!isApproved(asked.outcome)) {
+        audit(selfId, 'permission-denied', target.id, { kind: 'ask', outcome: asked.outcome })
+        saveStore(store)
+        return { ok: false, outcome: asked.outcome, ...(asked.error === undefined ? {} : { error: asked.error }), hint: '没有批准，这个会话的审批策略保持不变。' }
+      }
+      try {
+        approval.setPolicy(agent, 'ask')
+      } catch (error) {
+        return { ok: false, error: `宿主拒绝设置审批策略：${errorText(error)}` }
+      }
+      const grant = {
+        id: `grant-${randomUUID().slice(0, 8)}`,
+        kind: 'ask',
+        epoch: grantsEpoch,
+        sessionId: target.id,
+        policy: 'ask',
+        previousPolicy: previous ?? null,
+        why: req.why,
+        requestedBy: selfId,
+        createdAt: nowMs(),
+        status: 'active',
+      }
+      store.grants.push(grant)
+      audit(selfId, 'permission-grant-ask', target.id, { grantId: grant.id })
+      saveStore(store)
+      return {
+        ok: true,
+        grantId: grant.id,
+        session: { id: target.id, title: target.title || '(无标题)' },
+        policy: 'ask',
+        previousPolicy: previous ?? null,
+        hint: '这个会话接下来的危险动作会先问你；撤销用 sessions_permission {action:"revoke", id}。',
+      }
+    }
+
+    // grant-dir
+    const dir = resolvePath(req.dir)
+    if (!existsSync(dir)) return { ok: false, error: `目录不存在：${dir}` }
+    const asked = await askUser({
+      agent: exec.agent,
+      signal: exec.signal,
+      title: `给会话「${targetLabel}」加一个可写目录（${req.ttlMinutes} 分钟）`,
+      detail: `目录：${dir}\n到期自动撤销；只对 harness 文件工具生效，进程权限不变。`,
+      why: req.why,
+    })
+    if (!isApproved(asked.outcome)) {
+      audit(selfId, 'permission-denied', target.id, { kind: 'dir', dir, outcome: asked.outcome })
+      saveStore(store)
+      return { ok: false, outcome: asked.outcome, ...(asked.error === undefined ? {} : { error: asked.error }), hint: '没有批准，什么也没改。' }
+    }
+    const sandbox = ctx.get('sandboxPolicy')
+    if (sandbox === undefined || typeof sandbox.registerWritableRoot !== 'function') {
+      return { ok: false, error: '本 profile 没有 sandboxPolicy，做不了目录授权' }
+    }
+    let undo
+    try {
+      undo = sandbox.registerWritableRoot(live, dir)
+    } catch (error) {
+      return { ok: false, error: `宿主拒绝目录授权：${errorText(error)}` }
+    }
+    const grant = {
+      id: `grant-${randomUUID().slice(0, 8)}`,
+      kind: 'dir',
+      epoch: grantsEpoch,
+      sessionId: target.id,
+      dir,
+      ttlMinutes: req.ttlMinutes,
+      why: req.why,
+      requestedBy: selfId,
+      createdAt: nowMs(),
+      expiresAt: nowMs() + req.ttlMinutes * 60_000,
+      status: 'active',
+    }
+    store.grants.push(grant)
+    if (typeof undo === 'function') grantDisposers.set(grant.id, undo)
+    else grant.note = '宿主没有返回撤销函数：到期只能靠会话结束回收'
+    audit(selfId, 'permission-grant-dir', target.id, { grantId: grant.id, dir, ttlMinutes: req.ttlMinutes })
+    saveStore(store)
+    return {
+      ok: true,
+      grantId: grant.id,
+      session: { id: target.id, title: target.title || '(无标题)' },
+      dir,
+      ttlMinutes: req.ttlMinutes,
+      expiresAt: grant.expiresAt,
+      hint: '只对 harness 文件工具生效；到期自动撤销，提前撤销用 sessions_permission {action:"revoke", id}。',
+    }
+  }
+
   // ---- 工具 -----------------------------------------------------------
 
   function resolveTargetRow(query, rows) {
@@ -1025,6 +1292,21 @@ export function apply(ctx, config) {
     },
   }))
 
+  ctx.tools.register(makeTool({
+    name: 'sessions_permission',
+    description: '向用户申请权限或确认（三档，从最小到最大）：grant-dir 给某个在线会话多加一个可写目录（带有效期、可提前撤销）；grant-ask 让某个会话的危险动作先问人；confirm 在花钱/对外发送这类非权限动作前要一次确认。每次都必须带 why，并且**真的弹给用户**批准或拒绝——插件从不代批。宿主没有「把沙箱改成完全权限」的写入口，所以这里也没有那一档。',
+    parameters: {
+      action: { type: 'string', required: true, description: 'list（看现有授权）| grant-dir | grant-ask | revoke | confirm' },
+      session: { type: 'string', description: '目标会话 id 或唯一片段（grant-dir / grant-ask 必填）' },
+      dir: { type: 'string', description: 'grant-dir：绝对目录路径（必须已存在）' },
+      ttlMinutes: { type: 'integer', description: `grant-dir：有效期分钟数，默认 ${GRANT_LIMITS.defaultTtlMinutes}，上限 ${GRANT_LIMITS.maxTtlMinutes}` },
+      why: { type: 'string', description: '必填：为什么要这个权限 / 要做什么，会原样展示给用户' },
+      what: { type: 'string', description: 'confirm：具体准备做什么，会显示在确认卡片上' },
+      id: { type: 'string', description: 'revoke：要撤销的授权 id（来自 list）' },
+    },
+    execute: async (args, exec) => permissionAction({ args, exec }),
+  }))
+
   // ---- 给面板用的只读接口 ---------------------------------------------
 
   function trusted(req) {
@@ -1084,6 +1366,7 @@ export function apply(ctx, config) {
             reclaimable: task.reclaimable === true,
             line: taskSummary(task, nowMs()),
           })),
+          grants: store.grants.filter((grant) => isGrantActive(grant, nowMs())).map((grant) => grantRow(grant, nowMs())),
         })
       } catch (error) {
         return send(500, { ok: false, error: error instanceof Error ? error.message : String(error) })

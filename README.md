@@ -15,6 +15,7 @@
 | 监督目标会话 | `report`（默认只汇报）/ `steer`（必要时唤醒你）/ `guard`（显式条件下才取消） |
 | **新建会话并派活** | `sessions_create`：原生建会话 + 立刻投任务 + 自动回报（**默认关闭**，见下） |
 | 派活台账 | `sessions_tasks`：状态机（queued/running/waiting-approval/done/failed/canceled/timeout）、耗时、最后一句结论 |
+| **申请权限 / 要确认** | `sessions_permission`：目录授权（带 TTL）/ 会话级审批 / 普通确认，**全部由你批准** |
 | 面板 | 浮层面板（`shell.overlay`）：汇总、搜索、发送、消息流、会话列表、审计 |
 
 ## 安装
@@ -102,6 +103,30 @@ plugin_manager install_bundle C:\path\to\dsh-session-bus
 
 返回派活台账（只读）：状态、目标会话、预算、是否可回收、最后一句结论。
 
+### `sessions_permission`（S1-附加：要权限 / 要确认）
+
+三档，从最小到最大，**每一档都真的弹给用户批准或拒绝，插件从不代批**：
+
+| action | 作用 | 关键参数 |
+|---|---|---|
+| `list` | 看当前有效的授权（带剩余分钟） | — |
+| `grant-dir` | 给某个**在线**会话多加一个可写目录（L1，最小权限） | `session`、`dir`（绝对路径）、`ttlMinutes`（默认 30，上限 120） |
+| `grant-ask` | 让某个会话的危险动作先问人（L2，会话级策略，不动 profile 全局） | `session` |
+| `revoke` | 撤销某条授权（收紧，不需要审批） | `id` |
+| `confirm` | 花钱 / 对外发送这类**非权限**动作前要一次确认（L3） | `what` |
+
+```json
+{ "action": "grant-dir", "session": "2f1d2538", "dir": "D:\\output", "ttlMinutes": 30, "why": "要把导出的图写到 D:\\output" }
+{ "action": "confirm", "why": "要花 20 元买 API 额度", "what": "调用 3 次付费接口" }
+```
+
+边界（写死，别承诺做不到的）：
+
+- **宿主没有「把沙箱改成完全权限」的写入口** → 本插件不提供这一档，只能「你到界面里自己切档」。
+- 目录授权只对 **harness 文件工具**生效，进程权限不变；目录必须已存在、不能是软链。
+- 目录授权到期**自动撤销**；插件重载会让它在台账里变成 `stale`（授权效果归调用方，重载即回收），需要重新申请。
+- 每次申请都必须带 `why`，它会原样出现在用户的审批卡片上。
+
 ## 打开「自建会话」（默认关）
 
 两种方式，选一个：
@@ -169,22 +194,23 @@ plugin_manager install_bundle C:\path\to\dsh-session-bus
 ## 数据位置
 
 ```
-~/.dsh/session-bus/bus.json   # 消息、审计、标题缓存、监督记录、派活台账（tasks/creates）、运行时开关
+~/.dsh/session-bus/bus.json   # 消息、审计、标题缓存、监督记录、派活台账（tasks/creates）、授权台账（grants）、运行时开关
 ```
 
 删掉这个文件等于清空历史（插件会自动重建）。
 
-**结构升级**：文件里带 `version`（当前 2）。旧版库打开时自动迁移，并先留一份 `bus.json.bak-v1`；
+**结构升级**：文件里带 `version`（当前 3）。旧版库打开时自动迁移，并先留一份 `bus.json.bak-vN`；
 比本程序**更新**的结构或坏文件一律不碰（从空库开始，不写坏你的数据）。
 
 ## 开发
 
 ```bash
-node test/core.test.mjs   # 55 个用例（纯逻辑 + 打包一致性 + 语法校验，不依赖宿主）
+node test/core.test.mjs   # 64 个用例（纯逻辑 + 打包一致性 + 语法校验，不依赖宿主）
 ```
 
 ## 变更记录
 
+- **0.2.8** — `sessions_permission` 三档（目录授权带 TTL / 会话级审批开启 / 对话式确认），全程走宿主审批、不代批；授权台账 + 到期自动撤销
 - **0.2.7** — `sessions_create`（原生建会话 + 首投 + 自动回报，默认关、每日上限）、`sessions_tasks` 台账、状态机（含卡审批/超时/失败回收）、`/api/settings` 运行时开关、库结构 v2 + 迁移
 - **0.2.6** — 面板改挂 `shell.overlay`，修掉 rc.5 客户端半边整块不加载
 - **0.2.0** — 监督（report/steer/guard）、面板搜索与未读汇总、引用回复、待批徽章
