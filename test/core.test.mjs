@@ -2,15 +2,24 @@ import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  advanceTask,
   clampText,
+  dailyCount,
   detectSupervisionSignals,
   digestEvents,
+  migrateStore,
+  normalizeCreateRequest,
   normalizeSupervise,
   pendingApprovalsFromEvents,
   rateLimitRemaining,
   relayText,
+  resolveDailyLimit,
   resolveSession,
+  STORE_VERSION,
   supervisionSummary,
+  taskPromptText,
+  taskReportText,
+  taskSummary,
   threadId,
   titleFromEvents,
   unreadTotal,
@@ -331,4 +340,222 @@ test('panel.js 语法可解析（不执行）', async () => {
   const { Script } = await import('node:vm')
   const src = readFileSync(new URL('../panel.js', import.meta.url), 'utf8')
   assert.doesNotThrow(() => new Script(src, { filename: 'panel.js' }), 'panel.js 语法错误')
+})
+
+// ---- S1：库结构迁移（P9）--------------------------------------------
+// 教训：没有 version 迁移，之后每次改结构都要人工收拾旧库；写坏更糟——所以不认识就退空库。
+test('migrateStore：v1 旧库升到 v2，并补齐 tasks/creates/settings', () => {
+  const legacy = { version: 1, messages: [{ id: 'm1' }], audit: [{ ts: 1 }], titles: { a: 'b' }, supervisions: [] }
+  const store = migrateStore(legacy)
+  assert.equal(store.version, STORE_VERSION)
+  assert.deepEqual(store.messages, [{ id: 'm1' }])
+  assert.deepEqual(store.titles, { a: 'b' })
+  assert.deepEqual(store.tasks, [])
+  assert.deepEqual(store.creates, [])
+  assert.deepEqual(store.settings, {})
+})
+
+test('migrateStore：缺 version 的库按 v1 处理，不丢消息', () => {
+  const store = migrateStore({ messages: [], audit: [] })
+  assert.equal(store.version, STORE_VERSION)
+  assert.deepEqual(store.tasks, [])
+})
+
+test('migrateStore：比本程序新的库 / 坏结构一律返回 null（不写坏别人的文件）', () => {
+  assert.equal(migrateStore({ version: STORE_VERSION + 1, messages: [], audit: [] }), null)
+  assert.equal(migrateStore({ version: 2, audit: [] }), null)
+  assert.equal(migrateStore(null), null)
+  assert.equal(migrateStore([1, 2, 3]), null)
+})
+
+test('dailyCount：只算本地时区今天，昨天的记录不占额度', () => {
+  const now = new Date(2026, 10, 29, 12, 0, 0).getTime()
+  const yesterday = new Date(2026, 10, 28, 23, 59, 0).getTime()
+  const today = new Date(2026, 10, 29, 0, 1, 0).getTime()
+  assert.equal(dailyCount([{ ts: yesterday }, { ts: today }, { ts: now }], now), 2)
+  assert.equal(dailyCount([], now), 0)
+  assert.equal(dailyCount(undefined, now), 0)
+})
+
+test('resolveDailyLimit：运行时覆盖优先，落空回配置，超范围夹紧', () => {
+  assert.equal(resolveDailyLimit({}, 5), 5)
+  assert.equal(resolveDailyLimit({ createDailyLimit: 2 }, 5), 2)
+  assert.equal(resolveDailyLimit({ createDailyLimit: 999 }, 5), 50)
+  assert.equal(resolveDailyLimit({ createDailyLimit: 0 }, 5), 5)
+  assert.equal(resolveDailyLimit({ createDailyLimit: 'x' }, 5), 5)
+  assert.equal(resolveDailyLimit(undefined, undefined), 5)
+})
+
+// ---- S1：sessions_create 的参数收敛 ----------------------------------
+test('normalizeCreateRequest：prompt 必填且去空白', () => {
+  assert.match(normalizeCreateRequest({}).error, /prompt 必填/)
+  assert.match(normalizeCreateRequest({ prompt: '   ' }).error, /prompt 必填/)
+  assert.equal(normalizeCreateRequest({ prompt: '  跑测试并汇报  ' }).value.prompt, '跑测试并汇报')
+})
+
+test('normalizeCreateRequest：cwd 不传时继承发起方工作目录', () => {
+  const value = normalizeCreateRequest({ prompt: 'x' }, { defaultCwd: 'C:\\work' }).value
+  assert.equal(value.cwd, 'C:\\work')
+  assert.equal(normalizeCreateRequest({ prompt: 'x', cwd: 'D:\\other' }, { defaultCwd: 'C:\\work' }).value.cwd, 'D:\\other')
+})
+
+test('normalizeCreateRequest：provider/model 必须成对，推理等级依附于它们', () => {
+  assert.match(normalizeCreateRequest({ prompt: 'x', provider: 'p' }).error, /成对/)
+  assert.match(normalizeCreateRequest({ prompt: 'x', model: 'm' }).error, /成对/)
+  assert.match(normalizeCreateRequest({ prompt: 'x', reasoningEffort: 'max' }).error, /配套|provider/)
+  const ok = normalizeCreateRequest({ prompt: 'x', provider: 'p', model: 'm', reasoningEffort: 'max' }).value
+  assert.deepEqual([ok.provider, ok.model, ok.reasoningEffort], ['p', 'm', 'max'])
+})
+
+test('normalizeCreateRequest：budget 上下限收敛，非法值直接报错', () => {
+  const low = normalizeCreateRequest({ prompt: 'x', budget: { maxMs: 1000 } }).value.budget
+  assert.equal(low.maxMs, 60_000)
+  const high = normalizeCreateRequest({ prompt: 'x', budget: { maxCalls: 9999 } }).value.budget
+  assert.equal(high.maxCalls, 500)
+  assert.match(normalizeCreateRequest({ prompt: 'x', budget: { maxMs: -1 } }).error, /正数/)
+  assert.match(normalizeCreateRequest({ prompt: 'x', budget: 'nope' }).error, /对象/)
+  assert.equal(normalizeCreateRequest({ prompt: 'x' }).value.budget, undefined)
+})
+
+test('normalizeCreateRequest：标题截断到上限', () => {
+  const value = normalizeCreateRequest({ prompt: 'x', title: 't'.repeat(300) }).value
+  assert.equal(value.title.length, 120)
+})
+
+// ---- S1：首条任务正文与回执 -----------------------------------------
+test('taskPromptText：带任务号、发起方，且明确「不是用户本人实时说的」', () => {
+  const text = taskPromptText({ taskId: 'task-abc', senderLabel: '会话 1234', senderId: 'session-1', prompt: '把日志整理一下' })
+  assert.match(text, /task-abc/)
+  assert.match(text, /会话 1234/)
+  assert.match(text, /session-1/)
+  assert.match(text, /不是用户在聊天窗口里直接对你说的/)
+  assert.match(text, /把日志整理一下/)
+})
+
+test('taskReportText：状态用中文标签，带上最后一句与回收提示', () => {
+  const task = { id: 'task-1', status: 'failed', createdAt: 0, targetSessionId: 'session-abcdefgh', note: '没动静', reclaimable: true }
+  const text = taskReportText(task, 120_000)
+  assert.match(text, /task-1/)
+  assert.match(text, /失败（可回收）/)
+  assert.match(text, /没动静/)
+  assert.match(text, /2 分钟/)
+  assert.match(taskReportText({ ...task, status: 'waiting-approval' }, 0), /授权请求/)
+})
+
+test('taskSummary：一行能看出状态与目标', () => {
+  const line = taskSummary({ id: 'task-1', title: '整理日志', status: 'running', targetSessionId: 'session-abcdefgh', createdAt: 0 }, 90_000)
+  assert.match(line, /task-1/)
+  assert.match(line, /整理日志/)
+  assert.match(line, /running/)
+  assert.match(line, /1m/)
+})
+
+// ---- S1：状态机 advanceTask（纯函数）---------------------------------
+const baseTask = (patch = {}) => ({
+  id: 'task-1',
+  kind: 'create',
+  status: 'queued',
+  createdAt: 0,
+  targetSessionId: 'session-child',
+  reportToSessionId: 'session-parent',
+  cursor: 0,
+  eventCount: 0,
+  started: false,
+  ...patch,
+})
+
+const say = (text) => ({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } })
+
+test('advanceTask：看到 turn/start 就从 queued 变 running，不改入参', () => {
+  const task = baseTask()
+  const frozen = Object.freeze({ ...task })
+  const result = advanceTask(frozen, { now: 1000, live: true, events: [{ type: 'turn/start' }] })
+  assert.equal(result.task.status, 'running')
+  assert.equal(result.task.started, true)
+  assert.equal(result.changed, true)
+  assert.equal(result.report, null)
+  assert.equal(task.status, 'queued')
+})
+
+test('advanceTask：turn/end 直接 done，并带出最后一句结论', () => {
+  const task = baseTask({ status: 'running', started: true, startedAt: 0 })
+  const events = [{ type: 'turn/start' }, say('改完了，两个文件'), { type: 'turn/end' }]
+  const result = advanceTask(task, { now: 60_000, live: true, events })
+  assert.equal(result.task.status, 'done')
+  assert.equal(result.task.lastText, '改完了，两个文件')
+  assert.match(result.report, /已完成/)
+  assert.match(result.report, /改完了，两个文件/)
+})
+
+test('advanceTask：卡在授权时变 waiting-approval，且同一笔只报一次', () => {
+  const task = baseTask({ status: 'running', started: true, startedAt: 0 })
+  const events = [{ type: 'turn/start' }, { type: 'approval/asked', data: { id: 'ap-1', toolName: 'pwsh' } }]
+  const first = advanceTask(task, { now: 10_000, live: true, events })
+  assert.equal(first.task.status, 'waiting-approval')
+  assert.match(first.report, /授权请求/)
+  assert.deepEqual(first.task.notifiedApprovals, ['ap-1'])
+  const second = advanceTask(first.task, { now: 20_000, live: true, events })
+  assert.equal(second.report, null)
+})
+
+test('advanceTask：授权被决定后回到 running', () => {
+  const task = baseTask({ status: 'waiting-approval', started: true, startedAt: 0 })
+  const events = [
+    { type: 'turn/start' },
+    { type: 'approval/asked', data: { id: 'ap-1', toolName: 'pwsh' } },
+    { type: 'approval/decided', data: { id: 'ap-1' } },
+  ]
+  const result = advanceTask(task, { now: 30_000, live: true, events })
+  assert.equal(result.task.status, 'running')
+  assert.equal(result.changed, true)
+})
+
+test('advanceTask：建好 N 分钟没动静就判失败并可回收', () => {
+  const task = baseTask({ createdAt: 0 })
+  const result = advanceTask(task, { now: 301_000, live: true, events: [], firstMessageTimeoutMs: 300_000 })
+  assert.equal(result.task.status, 'failed')
+  assert.equal(result.task.reclaimable, true)
+  assert.match(result.task.note, /没有任何动静/)
+  assert.match(result.report, /失败（可回收）/)
+})
+
+test('advanceTask：超过预算标记 timeout', () => {
+  const task = baseTask({ status: 'running', started: true, startedAt: 0, budget: { maxMs: 60_000 } })
+  const result = advanceTask(task, { now: 90_000, live: true, events: [] })
+  assert.equal(result.task.status, 'timeout')
+  assert.match(result.report, /超时/)
+})
+
+test('advanceTask：终态不再推进', () => {
+  const done = baseTask({ status: 'done' })
+  const result = advanceTask(done, { now: 10 ** 12, live: false, events: [] })
+  assert.equal(result.task.status, 'done')
+  assert.equal(result.changed, false)
+  assert.equal(result.report, null)
+})
+
+// ---- S1：inject 只能是确定存在的核心服务 -----------------------------
+// 事故（2026-11-29）：inject 里写了 rc.5 不存在的服务，整个客户端半边静默不加载。
+// 宿主半边同理：新能力用的可选服务（sessionController / llm / workspaceRegistry …）必须走 ctx.get()，
+// 不能进 inject —— 缺一个就整块失败，且不报错。
+test('index.js 的 inject 不包含 S1 用到的可选服务', () => {
+  const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  const match = /export const inject = \[([^\]]*)\]/.exec(source)
+  assert.ok(match, '找不到 export const inject')
+  const injected = match[1].split(',').map((item) => item.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean)
+  for (const optional of ['sessionController', 'agentPresets', 'agentLoop', 'llm', 'workspaceRegistry', 'sessionPersistence', 'sessionTitle']) {
+    assert.ok(!injected.includes(optional), `${optional} 必须用 ctx.get() 读，不能写进 inject`)
+  }
+  for (const required of ['tools', 'sessions', 'agents']) {
+    assert.ok(injected.includes(required), `inject 少了必需的 ${required}`)
+  }
+})
+
+// ---- S1：工具确实注册了 ---------------------------------------------
+test('index.js 注册了 sessions_create / sessions_tasks', () => {
+  const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  assert.match(source, /name: 'sessions_create'/)
+  assert.match(source, /name: 'sessions_tasks'/)
+  // 默认关：DEFAULTS 里 createEnabled 必须是 false（用户没显式开之前不许自己建会话）
+  assert.match(source, /createEnabled: false/)
 })

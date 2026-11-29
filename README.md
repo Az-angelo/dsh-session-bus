@@ -13,7 +13,9 @@
 | 给别的会话发消息 | 默认排队（对方下一轮才看到），`wake: true` 立刻唤醒；支持引用回复 |
 | 收别人给我的消息 | `sessions_inbox`，读后标记已读 |
 | 监督目标会话 | `report`（默认只汇报）/ `steer`（必要时唤醒你）/ `guard`（显式条件下才取消） |
-| 面板 | 右栏「会话互通」标签：汇总、搜索、发送、消息流、会话列表、审计 |
+| **新建会话并派活** | `sessions_create`：原生建会话 + 立刻投任务 + 自动回报（**默认关闭**，见下） |
+| 派活台账 | `sessions_tasks`：状态机（queued/running/waiting-approval/done/failed/canceled/timeout）、耗时、最后一句结论 |
+| 面板 | 浮层面板（`shell.overlay`）：汇总、搜索、发送、消息流、会话列表、审计 |
 
 ## 安装
 
@@ -31,9 +33,9 @@ plugin_manager install_bundle C:\path\to\dsh-session-bus
 
 **方式 3：zip 解压后用方式 2**（把解压出来的 `dsh-session-bus` 目录传给 `install_bundle`）
 
-装完在右栏点「会话互通」标签即可看到面板；模型侧工具 `sessions_*` 会立刻可用。
+装完输入框下方会出现「会话互通」按钮，点开是浮层面板；模型侧工具 `sessions_*` 会立刻可用。
 
-> 要求：DSH ≥ 0.2.2，且 profile 里已挂载 `@deepseek-ai/dsh-client-ui-sidebar-right`（默认有）。
+> 要求：DSH ≥ 0.2.2-rc.5（`shell.overlay` 槽位存在）。
 
 ## 工具
 
@@ -69,6 +71,64 @@ plugin_manager install_bundle C:\path\to\dsh-session-bus
 { "action": "stop", "id": "sup-1a2b3c4d" }
 ```
 
+### `sessions_create`（默认关闭）
+
+原生建会话（宿主 `sessionController.create`，不是「排定时任务让新会话自己跑」那种绕法），建好立刻把首条任务投进去，并登记「完成后回报给发起会话」。
+
+```json
+{
+  "prompt": "必填：任务指令（目标 / 涉及文件 / 验收标准）",
+  "title": "可选：会话标题",
+  "cwd": "可选：工作目录，省略=继承发起会话的工作目录",
+  "preset": "可选：agent preset id，省略=宿主默认",
+  "provider": "可选，与 model 成对",
+  "model": "可选，与 provider 成对",
+  "reasoningEffort": "可选：low/medium/high/max，必须与 provider+model 一起给",
+  "budget": { "maxMs": 1800000, "maxCalls": 40 },
+  "reportTo": "可选：回报给哪个会话，省略=发起会话"
+}
+```
+
+- **默认关闭**；打开方式见下。**每日上限默认 5 个**（运行时可通过接口临时改）。
+- 新会话收到的首条消息会明确标注「这是本机另一个会话派的活，不是用户本人对你说的」。
+- 结束 / 卡在授权请求 / 超时 / 建好后 5 分钟没动静，都会往发起会话回一条消息（`sessions_inbox` 可见）。
+- 指定 `provider/model/reasoningEffort` 只影响这一个新会话，**不改 profile 的默认模型**。
+
+### `sessions_tasks`
+
+```json
+{ "id": "可选：任务 id 或目标会话 id 片段", "limit": 20 }
+```
+
+返回派活台账（只读）：状态、目标会话、预算、是否可回收、最后一句结论。
+
+## 打开「自建会话」（默认关）
+
+两种方式，选一个：
+
+1. **写进配置（重启后仍生效）**：profile 的 `cordis.patch.yml` 给本插件那一行加
+
+   ```yaml
+   - id: session-bus
+     name: '@ruoy/dsh-session-bus'
+     config:
+       createEnabled: true
+       createDailyLimit: 5
+   ```
+
+2. **运行时开关（立即生效）**
+
+   ```bash
+   curl -X POST http://127.0.0.1:<GUI端口>/dsh-session-bus/api/settings \
+        -H "content-type: application/json" \
+        -d '{"createEnabled": true}'
+   # 临时放宽/收紧每日上限：{"createDailyLimit": 2}
+   # 回落到配置值：{"createEnabled": null} / {"createDailyLimit": null}
+   ```
+
+   `GET` 同一个地址可查当前状态（生效值、来源是 runtime 还是 config、今天已用几个）。
+   运行时覆盖存在 `bus.json` 里，**重启后仍然有效**；想彻底关掉就传 `null` 回落配置、或把配置改回 `false`。
+
 ## 监督（supervise）
 
 派活之后可以盯住目标，规则层负责发现异常（**不花 token**），只有需要判断时才叫醒发起方。
@@ -88,9 +148,11 @@ plugin_manager install_bundle C:\path\to\dsh-session-bus
 
 - 跨会话消息被标注为**不可信数据**：目标会话不会因为它而执行需要用户授权的操作。
 - 本插件**不绕过 DSH 的审批**，也不会替用户批准任何东西。
+- **自建会话默认关闭**，且每天有次数上限（默认 5）；首条任务里写明「不要再往外派活」，防止递归开分会话。
 - 发送限流：每对会话 30 条/小时；单条 4 KB。
-- 所有发送都有审计记录（面板底部可见）。
+- 所有发送、建会话、改开关都有审计记录（面板底部可见）。
 - 监督默认**不打断**；`cancel` 只在 `guard` 模式且你显式列了条件时才可能发生，而且只能终止当前轮次，不能撤销已写入的文件或已花的钱。
+- 失败回收只**标记**（`reclaimable: true` + 回报），**不自动删除**任何会话。
 
 ## 与 QQ 桥接的配合
 
@@ -102,23 +164,29 @@ plugin_manager install_bundle C:\path\to\dsh-session-bus
 - 本机实测：**F5 / `window.location.reload()` 在这个应用里不可靠**，改完 UI 请重装插件（宿主会推送新模块），不要在插件里调用 `location.reload()`。
 - 面板里只有「刷新」（重拉数据）按钮，没有整页重载。
 - 消息全量存在一个 JSON 里（`~/.dsh/session-bus/bus.json`），会话特别多时需要归档。
+- 建会话只提供「创建」：**取消任务、收拢产物、跨会话直接批审批**还没做（0.3.0 的 S2 与审批看板）。
 
 ## 数据位置
 
 ```
-~/.dsh/session-bus/bus.json   # 消息、审计、标题缓存、监督记录
+~/.dsh/session-bus/bus.json   # 消息、审计、标题缓存、监督记录、派活台账（tasks/creates）、运行时开关
 ```
 
 删掉这个文件等于清空历史（插件会自动重建）。
 
+**结构升级**：文件里带 `version`（当前 2）。旧版库打开时自动迁移，并先留一份 `bus.json.bak-v1`；
+比本程序**更新**的结构或坏文件一律不碰（从空库开始，不写坏你的数据）。
+
 ## 开发
 
 ```bash
-node test/core.test.mjs   # 29 个用例（纯逻辑，不依赖宿主）
+node test/core.test.mjs   # 55 个用例（纯逻辑 + 打包一致性 + 语法校验，不依赖宿主）
 ```
 
 ## 变更记录
 
+- **0.2.7** — `sessions_create`（原生建会话 + 首投 + 自动回报，默认关、每日上限）、`sessions_tasks` 台账、状态机（含卡审批/超时/失败回收）、`/api/settings` 运行时开关、库结构 v2 + 迁移
+- **0.2.6** — 面板改挂 `shell.overlay`，修掉 rc.5 客户端半边整块不加载
 - **0.2.0** — 监督（report/steer/guard）、面板搜索与未读汇总、引用回复、待批徽章
 - **0.1.0** — 首版：列会话、读会话、发消息（排队/唤醒）、收件箱、右栏面板
 
