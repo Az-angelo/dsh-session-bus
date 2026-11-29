@@ -423,14 +423,21 @@ window.__ModuleLoader__.load({
     }
 
     function OpenButton() {
+      const [open, setOpen] = useBusOpen()
       const onClick = React.useCallback(() => {
-        try {
-          busCtx?.sidebarRight?.openTab(KIND)
-          busCtx?.layout?.openRightbar(true, false)
-        } catch (error) {
-          console.warn('session-bus: 打开面板失败', error)
+        // 右栏服务存在时优先用右栏（老宿主），否则切浮层（rc.5+）。
+        const right = busCtx?.get?.('sidebarRight')
+        if (right && busCtx?.get?.('sidebarRightTabs')) {
+          try {
+            right.openTab(KIND)
+            busCtx?.get?.('layout')?.openRightbar?.(true, false)
+            return
+          } catch (error) {
+            console.warn('session-bus: 右栏打开失败，退回浮层', error)
+          }
         }
-      }, [])
+        setOpen(!open)
+      }, [open])
       return h('button', { type: 'button', style: styles.trigger, onClick, title: t('open') },
         h('span', { 'aria-hidden': true }, '⇄'),
         h('span', null, t('open')),
@@ -439,10 +446,60 @@ window.__ModuleLoader__.load({
 
     let busCtx = null
 
+    // ── 开合状态（模块级小 store）──────────────────────────────────────────
+    // 按钮和浮层是两个独立槽位，必须共享同一份状态；内置只有 React，
+    // 没有 ReactDOM，所以不自己 portal，直接注册到宿主的 shell.overlay 槽。
+    const busState = { open: false, listeners: new Set() }
+    function setBusOpen(next) {
+      if (busState.open === next) return
+      busState.open = next
+      for (const fn of busState.listeners) {
+        try { fn() } catch { /* 单个订阅者出错不影响其它 */ }
+      }
+    }
+    function useBusOpen() {
+      const [open, setOpen] = React.useState(busState.open)
+      React.useEffect(() => {
+        const fn = () => setOpen(busState.open)
+        busState.listeners.add(fn)
+        fn()
+        return () => { busState.listeners.delete(fn) }
+      }, [])
+      return [open, setBusOpen]
+    }
+
+    // 浮层槽里的宿主：打开时渲染面板 + 遮罩，关闭时渲染 null。
+    function BusOverlay() {
+      const [open, setOpen] = useBusOpen()
+      if (!open) return null
+      return h('div', {
+        style: {
+          position: 'fixed',
+          inset: '0',
+          zIndex: 60,
+          display: 'flex',
+          justifyContent: 'flex-end',
+          background: 'rgba(0,0,0,0.28)',
+        },
+        onClick: (event) => { if (event.target === event.currentTarget) setOpen(false) },
+      }, h('div', {
+        style: {
+          width: 'min(420px, 92vw)',
+          height: '100%',
+          overflowY: 'auto',
+          background: 'var(--dsh-surface, #1e1f22)',
+          borderLeft: '1px solid var(--dsh-border, #3a3d42)',
+          boxShadow: '-8px 0 24px rgba(0,0,0,0.35)',
+        },
+      }, h(BusPanel)))
+    }
+
     return {
-      // 用整晚验证过的扁平数组写法：本版本客户端加载器不认 {required,optional} 对象形式，
-      // 一旦写成对象，整个客户端半边会加载失败（表现为按钮和面板都不见了）。
-      inject: ['slots', 'layout', 'sidebarRight', 'sidebarRightTabs', 'locale'],
+      // ⚠️ inject 是**硬依赖**：列了宿主没有的服务 → 整个客户端半边静默不加载。
+      // rc.5 实测客户端只有 layout / locale / sessions / slots / theme / timer /
+      // uiWorkspace / workspaces —— sidebarRight / sidebarRightTabs **不存在**
+      // （0.2.0 起所有人没面板的真因）。侧栏相关一律用 ctx.get 做可选。
+      inject: ['slots', 'layout', 'locale'],
       apply(ctx) {
         busCtx = ctx
         // 以页面 <html lang> 为准：宿主界面是中文时它一定是 zh-CN；
@@ -452,17 +509,29 @@ window.__ModuleLoader__.load({
           if (html) lang = html.startsWith('en') ? 'en' : 'zh'
         } catch { /* 保持默认（中文） */ }
 
-        ctx.effect(() => ctx.sidebarRightTabs.register({
-          id: KIND,
-          kind: KIND,
-          title: () => t('open'),
-        }), 'session-bus: tab type')
+        // 老宿主兼容：有右栏服务就额外注册一个标签（新宿主没有，走浮层）。
+        const tabs = ctx.get('sidebarRightTabs')
+        if (tabs) {
+          ctx.effect(() => tabs.register({
+            id: KIND,
+            kind: KIND,
+            title: () => t('open'),
+          }), 'session-bus: tab type')
 
-        ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
-          name: 'sidebar.right.pane.tab',
-          key: KIND,
-        }, BusPanel)), 'session-bus: tab body')
+          ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+            name: 'sidebar.right.pane.tab',
+            key: KIND,
+          }, BusPanel)), 'session-bus: tab body')
+        }
 
+        // 浮层宿主（rc.5 起的主形态）
+        ctx.effect(() => ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+          name: 'shell.overlay',
+          id: 'session-bus-panel',
+          order: 90,
+        }, BusOverlay)), 'session-bus: overlay')
+
+        // 输入框下方的开合按钮
         ctx.effect(() => ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
           name: 'conversation.composer.dock',
           id: 'session-bus-open',
