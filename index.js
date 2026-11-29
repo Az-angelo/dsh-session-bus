@@ -14,7 +14,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFil
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join, resolve as resolvePath } from 'node:path'
-import { advanceTask, clampText, dailyCount, isApproved, detectSupervisionSignals, digestEvents, GRANT_LIMITS, grantRemainingMs, isGrantActive, migrateStore, normalizeCreateRequest, normalizePermissionRequest, normalizeSupervise, pendingApprovalsFromEvents, permissionGrantSummary, rateLimitRemaining, relayText, resolveDailyLimit, resolveSession, STORE_VERSION, supervisionSummary, TASK_TERMINAL, taskPromptText, taskReportText, taskSummary, threadId, titleFromEvents, unreadTotal, validateSend } from './lib/core.mjs'
+import { advanceTask, clampText, dailyCount, isApproved, detectSupervisionSignals, digestEvents, GRANT_LIMITS, grantRemainingMs, isGrantActive, migrateStore, normalizeCreateRequest, normalizeDispatchRequest, normalizePermissionRequest, normalizeSupervise, pendingApprovalsFromEvents, permissionGrantSummary, promptDigest, rateLimitRemaining, relayText, resolveDailyLimit, resolveSession, STORE_VERSION, supervisionSummary, TASK_TERMINAL, taskPromptText, taskReportText, taskSummary, threadId, titleFromEvents, unreadTotal, validateSend } from './lib/core.mjs'
 
 export const name = 'session-bus'
 // Cordis 要求：ctx.<service> 读取前必须在 inject 里声明；可选服务用 ctx.get('name') 读。
@@ -722,7 +722,9 @@ export function apply(ctx, config) {
       targetSessionId: sessionId,
       reportToSessionId: reportToId,
       createdBy: selfId,
+      promptText: clampText(req.prompt, 4000),
       promptPreview: clampText(req.prompt, 200),
+      promptDigest: promptDigest(req.prompt),
       budget: req.budget,
       cursor: 0,
       eventCount: 0,
@@ -1037,6 +1039,172 @@ export function apply(ctx, config) {
     }
   }
 
+  /** 台账里一条任务的完整视图（工具返回用；只放 JSON-safe 的字段，undefined 会被宿主拒）。 */
+  function taskDetail(task) {
+    const now = nowMs()
+    return {
+      id: task.id,
+      kind: task.kind ?? 'create',
+      title: task.title ?? '',
+      status: task.status,
+      targetSessionId: task.targetSessionId,
+      reportTo: task.reportToSessionId ?? '',
+      budget: task.budget ?? null,
+      createdAt: task.createdAt ?? 0,
+      startedAt: task.startedAt ?? null,
+      endedAt: task.endedAt ?? null,
+      calls: task.calls ?? 0,
+      retries: task.retries ?? 0,
+      reclaimable: task.reclaimable === true,
+      note: task.note ?? '',
+      lastText: task.lastText ?? '',
+      promptPreview: task.promptPreview ?? '',
+      deliverables: Array.isArray(task.deliverables) ? task.deliverables : [],
+      line: taskSummary(task, now),
+    }
+  }
+
+  /** 真取消：调宿主的 sessionController.cancel，只能停当前这一轮（撤销不了已经写下的东西）。 */
+  function cancelTask(task, why) {
+    let stopped = false
+    let cancelError = ''
+    const controller = ctx.get('sessionController')
+    if (controller === undefined || typeof controller.cancel !== 'function') {
+      cancelError = '本机没有 sessionController.cancel'
+    } else {
+      try {
+        controller.cancel({ sessionId: task.targetSessionId })
+        stopped = true
+      } catch (error) {
+        // 目标不在线 / 没有可停的轮次时这里会抛——别把它说成「本机不支持」
+        cancelError = errorText(error)
+      }
+    }
+    task.status = 'canceled'
+    task.endedAt = nowMs()
+    task.note = why
+    task.cancelRequested = stopped
+    task.cancelError = cancelError
+    return stopped
+  }
+
+  /** 失败重发：只允许一次，不无限重试。 */
+  async function retryTask({ task, selfId }) {
+    // 先看次数再看状态：重发过一次的任务状态会回到 queued，用「状态不对」报错会误导调用方
+    if ((task.retries ?? 0) >= 1) return { ok: false, error: '这条任务已经重发过一次了（不无限重试）' }
+    if (task.status !== 'failed' && task.status !== 'timeout') {
+      return { ok: false, error: `只有失败/超时的任务能重发（当前是 ${task.status}）` }
+    }
+    const prompt = task.promptText || task.promptPreview || ''
+    if (!prompt.trim()) return { ok: false, error: '台账里没有存下原文，无法重发' }
+    const rows = await allRows(undefined)
+    const targetRow = rows.find((row) => row.id === task.targetSessionId)
+    if (targetRow === undefined) return { ok: false, error: '目标会话已经不在了，重发没有意义' }
+    const text = taskPromptText({ taskId: task.id, senderLabel: labelForSession(selfId), senderId: selfId, prompt })
+    const sendResult = await sendMessage({ fromId: selfId, fromLabel: `派活 ${task.id}`, toRow: targetRow, text, wake: true })
+    if (sendResult.ok !== true) return sendResult
+    const live = ctx.sessions.get(task.targetSessionId)
+    let cursor = 0
+    if (live !== undefined) {
+      try { cursor = live.snapshotEvents()?.length ?? 0 } catch { cursor = 0 }
+    }
+    task.retries = (task.retries ?? 0) + 1
+    task.status = 'queued'
+    task.started = false
+    task.startedAt = undefined
+    task.cursor = cursor
+    task.eventCount = 0
+    task.endedAt = undefined
+    task.reclaimable = false
+    task.reportedStatus = null
+    task.note = '已重发一次'
+    saveStore(store)
+    audit(selfId, 'task-retry', task.targetSessionId, { taskId: task.id, messageId: sendResult.messageId })
+    return { ok: true, taskId: task.id, status: task.status, retries: task.retries, messageId: sendResult.messageId }
+  }
+
+  /** sessions_dispatch：派给已有会话（同目标同 prompt 未结束 → 复用，不重发）。 */
+  async function dispatchTask({ args, selfId, signal }) {
+    const check = normalizeDispatchRequest(args)
+    if (check.error) return { ok: false, error: check.error }
+    const req = check.value
+    const rows = await allRows(signal)
+    const resolved = resolveTargetRow(req.to, rows)
+    if (resolved.error) return { ok: false, error: resolved.error }
+    const target = resolved.row
+    if (target.id === selfId) return { ok: false, error: '不能给自己派活：自己干就行，还省一次唤醒' }
+
+    const digest = promptDigest(req.prompt)
+    const existing = store.tasks.find((task) => !TASK_TERMINAL.has(task.status)
+      && task.targetSessionId === target.id
+      && task.promptDigest === digest)
+    if (existing !== undefined) {
+      return {
+        ok: true,
+        duplicate: true,
+        taskId: existing.id,
+        sessionId: target.id,
+        status: existing.status,
+        hint: '同一个会话上已经有一条一样的任务在跑，直接复用，没有再发一遍。',
+      }
+    }
+
+    const taskId = `task-${randomUUID().slice(0, 8)}`
+    const text = taskPromptText({ taskId, senderLabel: labelForSession(selfId), senderId: selfId, prompt: req.prompt })
+    const sendResult = await sendMessage({
+      fromId: selfId,
+      fromLabel: `派活 ${taskId}`,
+      toRow: target,
+      text,
+      wake: req.wake,
+    })
+    if (sendResult.ok !== true) return sendResult
+
+    const live = ctx.sessions.get(target.id)
+    let cursor = 0
+    if (live !== undefined) {
+      try { cursor = live.snapshotEvents()?.length ?? 0 } catch { cursor = 0 }
+    }
+    const task = {
+      id: taskId,
+      kind: 'dispatch',
+      title: req.title || clampText(req.prompt.split('\n')[0], 60),
+      status: 'queued',
+      createdAt: nowMs(),
+      targetSessionId: target.id,
+      reportToSessionId: selfId,
+      createdBy: selfId,
+      promptText: clampText(req.prompt, 4000),
+      promptPreview: clampText(req.prompt, 200),
+      promptDigest: digest,
+      messageId: sendResult.messageId,
+      budget: req.budget,
+      cursor,
+      eventCount: 0,
+      started: false,
+      reportedStatus: null,
+    }
+    store.tasks.push(task)
+    saveStore(store)
+    audit(selfId, 'dispatch', target.id, { taskId, messageId: sendResult.messageId, wake: req.wake })
+    return {
+      ok: true,
+      taskId,
+      sessionId: target.id,
+      session: { id: target.id, title: target.title || '(无标题)', live: target.live === true },
+      status: task.status,
+      wake: req.wake,
+      messageId: sendResult.messageId,
+      delivery: sendResult.status,
+      budget: req.budget ?? null,
+      hint: target.live !== true
+        ? '目标不在线：消息已排队，它下次运行（你打开它）时才看得到；在那之前状态一直是 queued，5 分钟后会被判失败。'
+        : req.wake
+          ? '已唤醒它开始干；结束 / 卡授权 / 超时会回报到这个会话。'
+          : '已投递到它的收件箱，它下一轮才看到；状态会在它消费后推进。',
+    }
+  }
+
   // ---- 工具 -----------------------------------------------------------
 
   function resolveTargetRow(query, rows) {
@@ -1257,38 +1425,92 @@ export function apply(ctx, config) {
   }))
 
   ctx.tools.register(makeTool({
-    name: 'sessions_tasks',
-    description: '查看派活台账：由本插件建出来的会话任务的状态、目标会话、耗时、最后一句结论。只读；不给 id 时列最近的。',
+    name: 'sessions_dispatch',
+    description: '把活派给一个已有会话并跟踪它：登记 taskId、登记「完成后回报给发起方」，结束/卡授权/超时会回报。同一个会话上已有一样的任务没结束时直接复用，不会重复发。取消、重发一次、看详情用 sessions_tasks。',
     parameters: {
-      id: { type: 'string', description: '可选：任务 id 或目标会话 id 的片段' },
-      limit: { type: 'integer', description: '最多几行（默认 20）' },
+      to: { type: 'string', required: true, description: '目标会话 id（可用唯一片段或标题）' },
+      prompt: { type: 'string', required: true, description: '要它做的事：目标、涉及的文件/目录、验收标准' },
+      title: { type: 'string', description: '任务名（台账里显示，省略取 prompt 首行）' },
+      wake: { type: 'boolean', description: '是否立刻唤醒目标（默认 true；false = 只排队等它下一轮）' },
+      budget: { type: 'object', description: '可选预算 { maxMs?, maxCalls? }：超了标记 timeout 并回报' },
     },
-    execute: async (args) => {
-      const needle = String(args.id ?? '').trim()
-      const limit = Math.min(Math.max(Number(args.limit ?? 20), 1), 100)
-      const rows = [...store.tasks].reverse().filter((task) => needle === ''
-        || task.id.includes(needle)
-        || String(task.targetSessionId ?? '').includes(needle))
-      return {
-        ok: true,
-        total: store.tasks.length,
-        active: store.tasks.filter((task) => !TASK_TERMINAL.has(task.status)).length,
-        createEnabled: createEnabledNow(),
-        usedToday: createsToday(),
-        dailyLimit: dailyLimitNow(),
-        tasks: rows.slice(0, limit).map((task) => ({
-          id: task.id,
-          title: task.title ?? '',
-          status: task.status,
-          targetSessionId: task.targetSessionId,
-          reportTo: task.reportToSessionId ?? '',
-          budget: task.budget ?? null,
-          reclaimable: task.reclaimable === true,
-          note: task.note ?? '',
-          lastText: task.lastText ? clampText(task.lastText, 600) : '',
-          line: taskSummary(task, nowMs()),
-        })),
+    execute: async (args, exec) => {
+      exec.signal?.throwIfAborted?.()
+      const selfId = exec.agent?.session?.id
+      if (!selfId) return { ok: false, error: '拿不到发起会话 id，无法登记回报目标' }
+      return dispatchTask({ args, selfId, signal: exec.signal })
+    },
+  }))
+
+  ctx.tools.register(makeTool({
+    name: 'sessions_tasks',
+    description: '派活台账：list 看最近的任务（状态、目标、耗时、产物）；get 看单条详情；cancel 真取消（只能停当前那一轮）；retry 失败/超时的任务重发一次（不无限重试）。',
+    parameters: {
+      action: { type: 'string', description: 'list（默认）| get | cancel | retry' },
+      id: { type: 'string', description: '任务 id 或目标会话 id 的片段（get/cancel/retry 必填）' },
+      limit: { type: 'integer', description: 'list 时最多几行（默认 20）' },
+    },
+    execute: async (args, exec) => {
+      const action = String(args.action ?? 'list').trim() || 'list'
+      const selfId = exec.agent?.session?.id
+      if (action === 'list') {
+        const needle = String(args.id ?? '').trim()
+        const limit = Math.min(Math.max(Number(args.limit ?? 20), 1), 100)
+        const rows = [...store.tasks].reverse().filter((task) => needle === ''
+          || task.id.includes(needle)
+          || String(task.targetSessionId ?? '').includes(needle))
+        return {
+          ok: true,
+          total: store.tasks.length,
+          active: store.tasks.filter((task) => !TASK_TERMINAL.has(task.status)).length,
+          createEnabled: createEnabledNow(),
+          usedToday: createsToday(),
+          dailyLimit: dailyLimitNow(),
+          tasks: rows.slice(0, limit).map((task) => ({
+            id: task.id,
+            kind: task.kind ?? 'create',
+            title: task.title ?? '',
+            status: task.status,
+            targetSessionId: task.targetSessionId,
+            reportTo: task.reportToSessionId ?? '',
+            budget: task.budget ?? null,
+            calls: task.calls ?? 0,
+            retries: task.retries ?? 0,
+            deliverables: Array.isArray(task.deliverables) ? task.deliverables.length : 0,
+            reclaimable: task.reclaimable === true,
+            note: task.note ?? '',
+            lastText: task.lastText ? clampText(task.lastText, 600) : '',
+            line: taskSummary(task, nowMs()),
+          })),
+        }
       }
+      if (action !== 'get' && action !== 'cancel' && action !== 'retry') {
+        return { ok: false, error: 'action 只能是 list / get / cancel / retry' }
+      }
+      const needle = String(args.id ?? '').trim()
+      if (needle === '') return { ok: false, error: `${action} 需要 id（任务 id 或目标会话片段）` }
+      const task = [...store.tasks].reverse().find((row) => row.id === needle
+        || row.id.includes(needle)
+        || String(row.targetSessionId ?? '').includes(needle))
+      if (task === undefined) return { ok: false, error: `找不到任务「${needle}」` }
+      if (action === 'get') return { ok: true, task: taskDetail(task) }
+      if (action === 'cancel') {
+        if (TASK_TERMINAL.has(task.status)) return { ok: false, error: `这条任务已经 ${task.status}，不用取消` }
+        const stopped = cancelTask(task, '调用方取消')
+        reportTask(task, taskReportText(task, nowMs()))
+        saveStore(store)
+        audit(selfId, 'task-cancel', task.targetSessionId, { taskId: task.id, stopped })
+        return {
+          ok: true,
+          taskId: task.id,
+          status: task.status,
+          stopped,
+          hint: stopped
+            ? '已请求宿主停掉它当前这一轮；已经写下的文件 / 已经花的钱收不回来。'
+            : `台账已标成取消，但没停成目标（${task.cancelError || '未知原因'}）——它可能还在跑。`,
+        }
+      }
+      return retryTask({ task, selfId })
     },
   }))
 

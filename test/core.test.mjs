@@ -4,6 +4,7 @@ import test from 'node:test'
 import {
   advanceTask,
   clampText,
+  collectDeliverables,
   dailyCount,
   detectSupervisionSignals,
   digestEvents,
@@ -14,10 +15,12 @@ import {
   isGrantActive,
   migrateStore,
   normalizeCreateRequest,
+  normalizeDispatchRequest,
   normalizePermissionRequest,
   normalizeSupervise,
   pendingApprovalsFromEvents,
   permissionGrantSummary,
+  promptDigest,
   rateLimitRemaining,
   relayText,
   resolveDailyLimit,
@@ -481,11 +484,16 @@ const baseTask = (patch = {}) => ({
 })
 
 const say = (text) => ({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } })
+// 目标会话里出现「带本任务号」的那条用户消息 = 我们派的活真的被消费了
+const ownMsg = (taskId, text = '干这个') => ({
+  type: 'user/message',
+  data: { message: { role: 'user', content: [{ type: 'text', text: `【会话总线·派活】任务 ${taskId} ${text}` }] } },
+})
 
-test('advanceTask：看到 turn/start 就从 queued 变 running，不改入参', () => {
+test('advanceTask：看到「带任务号的用户消息」就从 queued 变 running，不改入参', () => {
   const task = baseTask()
   const frozen = Object.freeze({ ...task })
-  const result = advanceTask(frozen, { now: 1000, live: true, events: [{ type: 'turn/start' }] })
+  const result = advanceTask(frozen, { now: 1000, live: true, events: [ownMsg('task-1')] })
   assert.equal(result.task.status, 'running')
   assert.equal(result.task.started, true)
   assert.equal(result.changed, true)
@@ -495,7 +503,7 @@ test('advanceTask：看到 turn/start 就从 queued 变 running，不改入参',
 
 test('advanceTask：turn/end 直接 done，并带出最后一句结论', () => {
   const task = baseTask({ status: 'running', started: true, startedAt: 0 })
-  const events = [{ type: 'turn/start' }, say('改完了，两个文件'), { type: 'turn/end' }]
+  const events = [ownMsg('task-1'), { type: 'turn/start' }, say('改完了，两个文件'), { type: 'turn/end' }]
   const result = advanceTask(task, { now: 60_000, live: true, events })
   assert.equal(result.task.status, 'done')
   assert.equal(result.task.lastText, '改完了，两个文件')
@@ -503,9 +511,70 @@ test('advanceTask：turn/end 直接 done，并带出最后一句结论', () => {
   assert.match(result.report, /改完了，两个文件/)
 })
 
+test('advanceTask：目标空闲时消息只以「收件箱插入」出现，也要能认出来（真机踩过）', () => {
+  const task = baseTask({ createdAt: 0 })
+  const events = [
+    {
+      type: 'agent/inbox/spliced',
+      data: { inserted: [{ role: 'user', content: [{ type: 'text', text: `【会话总线·派活】任务 ${task.id} 干活` }] }] },
+    },
+    say('received'),
+    { type: 'turn/end' },
+  ]
+  const result = advanceTask(task, { now: 10_000, live: true, events })
+  assert.equal(result.task.status, 'done')
+  assert.equal(result.task.lastText, 'received')
+})
+
+test('advanceTask：游标已经越过完成事件时（旧逻辑漏判）也要能补判完成', () => {
+  const events = [ownMsg('task-1'), say('做完了'), { type: 'turn/end' }]
+  const task = baseTask({ cursor: 3, started: false })
+  const result = advanceTask(task, { now: 1000, live: true, events })
+  assert.equal(result.task.status, 'done')
+  assert.equal(result.task.lastText, '做完了')
+})
+
+test('advanceTask：重发后用最后一次出现的那条消息判定开始', () => {
+  const events = [
+    ownMsg('task-1', '第一次'),
+    say('第一次失败'),
+    { type: 'turn/end' },
+    ownMsg('task-1', '重发'),
+    say('这次成了'),
+    { type: 'turn/end' },
+  ]
+  const task = baseTask({ cursor: 3, retries: 1 })
+  const result = advanceTask(task, { now: 1000, live: true, events })
+  assert.equal(result.task.status, 'done')
+  assert.equal(result.task.lastText, '这次成了')
+})
+
+test('advanceTask：派给「正在忙」的会话时，别人那一轮的 turn/end 不能把我们的任务判完成', () => {
+  const task = baseTask({ createdAt: 0 })
+  // 目标会话自己那一轮刚好结束，但我们那条消息还没被消费
+  const events = [{ type: 'turn/start' }, say('它自己在干别的'), { type: 'turn/end' }]
+  const result = advanceTask(task, { now: 5_000, live: true, events })
+  assert.equal(result.task.status, 'queued')
+  assert.equal(result.task.started, false)
+  assert.equal(result.report, null)
+})
+
+test('advanceTask：收工具调用次数与产物（供预算与回执用）', () => {
+  const task = baseTask({ status: 'running', started: true, startedAt: 0 })
+  const events = [
+    ownMsg('task-1'),
+    { type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ path: 'D:\\out\\a.png' }) } },
+    { type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ path: 'D:\\out\\a.png' }) } },
+    { type: 'tool/call', data: { name: 'pwsh', arguments: '{"command":"ls"}' } },
+  ]
+  const result = advanceTask(task, { now: 10_000, live: true, events })
+  assert.equal(result.task.calls, 3)                       // 三次 tool/call 全算（预算按总调用数）
+  assert.deepEqual(result.task.deliverables, [{ tool: 'write', path: 'D:\\out\\a.png' }])
+})
+
 test('advanceTask：卡在授权时变 waiting-approval，且同一笔只报一次', () => {
   const task = baseTask({ status: 'running', started: true, startedAt: 0 })
-  const events = [{ type: 'turn/start' }, { type: 'approval/asked', data: { id: 'ap-1', toolName: 'pwsh' } }]
+  const events = [ownMsg('task-1'), { type: 'approval/asked', data: { id: 'ap-1', toolName: 'pwsh' } }]
   const first = advanceTask(task, { now: 10_000, live: true, events })
   assert.equal(first.task.status, 'waiting-approval')
   assert.match(first.report, /授权请求/)
@@ -517,7 +586,7 @@ test('advanceTask：卡在授权时变 waiting-approval，且同一笔只报一�
 test('advanceTask：授权被决定后回到 running', () => {
   const task = baseTask({ status: 'waiting-approval', started: true, startedAt: 0 })
   const events = [
-    { type: 'turn/start' },
+    ownMsg('task-1'),
     { type: 'approval/asked', data: { id: 'ap-1', toolName: 'pwsh' } },
     { type: 'approval/decided', data: { id: 'ap-1' } },
   ]
@@ -526,12 +595,12 @@ test('advanceTask：授权被决定后回到 running', () => {
   assert.equal(result.changed, true)
 })
 
-test('advanceTask：建好 N 分钟没动静就判失败并可回收', () => {
+test('advanceTask：派出去 N 分钟还没被消费就判失败并可回收', () => {
   const task = baseTask({ createdAt: 0 })
   const result = advanceTask(task, { now: 301_000, live: true, events: [], firstMessageTimeoutMs: 300_000 })
   assert.equal(result.task.status, 'failed')
   assert.equal(result.task.reclaimable, true)
-  assert.match(result.task.note, /没有任何动静/)
+  assert.match(result.task.note, /还没被目标会话消费/)
   assert.match(result.report, /失败（可回收）/)
 })
 
@@ -542,12 +611,65 @@ test('advanceTask：超过预算标记 timeout', () => {
   assert.match(result.report, /超时/)
 })
 
+test('advanceTask：工具调用超过 maxCalls 也算超时（预算硬闸）', () => {
+  const task = baseTask({ status: 'running', started: true, startedAt: 0, budget: { maxCalls: 1 } })
+  const events = [
+    ownMsg('task-1'),
+    { type: 'tool/call', data: { name: 'pwsh', arguments: '{}' } },
+    { type: 'tool/call', data: { name: 'pwsh', arguments: '{}' } },
+  ]
+  const result = advanceTask(task, { now: 10_000, live: true, events })
+  assert.equal(result.task.status, 'timeout')
+  assert.match(result.task.note, /超过预算/)
+})
+
 test('advanceTask：终态不再推进', () => {
   const done = baseTask({ status: 'done' })
   const result = advanceTask(done, { now: 10 ** 12, live: false, events: [] })
   assert.equal(result.task.status, 'done')
   assert.equal(result.changed, false)
   assert.equal(result.report, null)
+})
+
+// ---- S2：派活参数 / 去重指纹 / 产物 --------------------------------
+test('normalizeDispatchRequest：to 与 prompt 必填', () => {
+  assert.match(normalizeDispatchRequest({}).error, /to 必填/)
+  assert.match(normalizeDispatchRequest({ to: 'abc' }).error, /prompt 必填/)
+  const ok = normalizeDispatchRequest({ to: 'abc', prompt: '  跑测试  ' }).value
+  assert.deepEqual([ok.to, ok.prompt, ok.wake, ok.budget], ['abc', '跑测试', true, undefined])
+  assert.equal(normalizeDispatchRequest({ to: 'abc', prompt: 'x', wake: false }).value.wake, false)
+})
+
+test('promptDigest：同样的文本同指纹，不同文本不一样', () => {
+  assert.equal(promptDigest('跑测试'), promptDigest('跑测试'))
+  assert.notEqual(promptDigest('跑测试'), promptDigest('跑测试 '))
+  assert.match(promptDigest('x'), /^[0-9a-f]{8}$/)
+})
+
+test('collectDeliverables：只认写入类工具、去重、带工具名', () => {
+  const events = [
+    { type: 'tool/call', data: { name: 'read', arguments: '{"path":"D:\\\\in\\\\a.txt"}' } },
+    { type: 'tool/call', data: { name: 'write', arguments: '{"path":"D:\\\\out\\\\b.png"}' } },
+    { type: 'tool/call', data: { name: 'write', arguments: '{"path":"D:\\\\out\\\\b.png"}' } },
+  ]
+  const found = collectDeliverables(events)
+  assert.equal(found.length, 1)
+  assert.match(found[0].path, /b\.png/)
+  assert.equal(found[0].tool, 'write')
+})
+
+test('taskReportText：回执里带上产物清单与调用次数', () => {
+  const text = taskReportText({
+    id: 'task-1',
+    status: 'done',
+    createdAt: 0,
+    targetSessionId: 'session-abcdefgh',
+    deliverables: [{ tool: 'write', path: 'D:\\out\\b.png' }],
+    calls: 7,
+  }, 0)
+  assert.match(text, /产出（1）/)
+  assert.match(text, /D:\\out\\b\.png/)
+  assert.match(text, /工具调用：7 次/)
 })
 
 // ---- S1：inject 只能是确定存在的核心服务 -----------------------------
@@ -568,10 +690,11 @@ test('index.js 的 inject 不包含 S1 用到的可选服务', () => {
 })
 
 // ---- S1：工具确实注册了 ---------------------------------------------
-test('index.js 注册了 sessions_create / sessions_tasks', () => {
+test('index.js 注册了 sessions_create / sessions_tasks / sessions_dispatch / sessions_permission', () => {
   const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
-  assert.match(source, /name: 'sessions_create'/)
-  assert.match(source, /name: 'sessions_tasks'/)
+  for (const name of ['sessions_create', 'sessions_tasks', 'sessions_dispatch', 'sessions_permission']) {
+    assert.ok(source.includes(`name: '${name}'`), `index.js 没有注册 ${name}`)
+  }
   // 默认关：DEFAULTS 里 createEnabled 必须是 false（用户没显式开之前不许自己建会话）
   assert.match(source, /createEnabled: false/)
 })

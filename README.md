@@ -14,7 +14,8 @@
 | 收别人给我的消息 | `sessions_inbox`，读后标记已读 |
 | 监督目标会话 | `report`（默认只汇报）/ `steer`（必要时唤醒你）/ `guard`（显式条件下才取消） |
 | **新建会话并派活** | `sessions_create`：原生建会话 + 立刻投任务 + 自动回报（**默认关闭**，见下） |
-| 派活台账 | `sessions_tasks`：状态机（queued/running/waiting-approval/done/failed/canceled/timeout）、耗时、最后一句结论 |
+| **派活到已有会话** | `sessions_dispatch`：登记 taskId、去重、跟踪状态、结束回报产物（可设预算） |
+| 派活台账 | `sessions_tasks`：list / get / **cancel（真停）** / retry（一次），含状态机、耗时、产物、调用次数 |
 | **申请权限 / 要确认** | `sessions_permission`：目录授权（带 TTL）/ 会话级审批 / 普通确认，**全部由你批准** |
 | 面板 | 浮层面板（`shell.overlay`）：汇总、搜索、发送、消息流、会话列表、审计 |
 
@@ -98,10 +99,32 @@ plugin_manager install_bundle C:\path\to\dsh-session-bus
 ### `sessions_tasks`
 
 ```json
-{ "id": "可选：任务 id 或目标会话 id 片段", "limit": 20 }
+{ "action": "list", "limit": 20 }
+{ "action": "get",    "id": "task-xxxx 或目标会话片段" }
+{ "action": "cancel", "id": "..." }   // 真取消：停掉目标当前那一轮
+{ "action": "retry",  "id": "..." }   // 只给失败/超时用，且只重发一次
 ```
 
-返回派活台账（只读）：状态、目标会话、预算、是否可回收、最后一句结论。
+返回派活台账：状态、目标会话、预算、工具调用次数、产物清单、最后一句结论。
+
+### `sessions_dispatch`（派给已有会话并跟踪）
+
+```json
+{
+  "to": "目标会话 id / 前缀 / 标题",
+  "prompt": "要它做的事（目标 + 验收标准）",
+  "title": "可选：任务名",
+  "wake": true,
+  "budget": { "maxMs": 1800000, "maxCalls": 20 }
+}
+```
+
+- **去重**：同一个会话上已有一样的任务（按 prompt 指纹比对）没结束时，直接返回那条，不会重复发。
+- **跟踪**：状态机 `queued → running → waiting-approval → done / failed / canceled / timeout`，
+  结束 / 卡授权 / 超预算 / 5 分钟没被消费，都会回报给发起会话，并带上**产物清单**与**工具调用次数**。
+- **真取消**：`sessions_tasks {action:"cancel"}` 会调宿主的 `sessionController.cancel`（只能停当前那一轮；
+  已经写下的文件、已经花的钱收不回来）。目标不在线时返回 `stopped:false` 并说明原因。
+- **预算**：`maxCalls` 按目标会话的工具调用数计，超了标 `timeout` 并回报（不自动杀，要停请 cancel）。
 
 ### `sessions_permission`（S1-附加：要权限 / 要确认）
 
@@ -205,11 +228,12 @@ plugin_manager install_bundle C:\path\to\dsh-session-bus
 ## 开发
 
 ```bash
-node test/core.test.mjs   # 64 个用例（纯逻辑 + 打包一致性 + 语法校验，不依赖宿主）
+node test/core.test.mjs   # 74 个用例（纯逻辑 + 打包一致性 + 语法校验，不依赖宿主）
 ```
 
 ## 变更记录
 
+- **0.2.9** — `sessions_dispatch`（派给已有会话）+ 台账升级：真取消、失败重发一次、同目标同 prompt 去重、`budget.maxCalls` 计数、结束汇总产物
 - **0.2.8** — `sessions_permission` 三档（目录授权带 TTL / 会话级审批开启 / 对话式确认），全程走宿主审批、不代批；授权台账 + 到期自动撤销
 - **0.2.7** — `sessions_create`（原生建会话 + 首投 + 自动回报，默认关、每日上限）、`sessions_tasks` 台账、状态机（含卡审批/超时/失败回收）、`/api/settings` 运行时开关、库结构 v2 + 迁移
 - **0.2.6** — 面板改挂 `shell.overlay`，修掉 rc.5 客户端半边整块不加载
