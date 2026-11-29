@@ -1222,6 +1222,7 @@ export function apply(ctx, config) {
   const bridgePending = new Map()   // id -> { id, sessionId, toolName, reason, createdAt, resolve }
   let panelSeenAt = 0
   let panelPing = { at: 0, version: '' }   // 客户端半边自报的版本 + 心跳（用来判断「新面板到底上没上」）
+  const panelNotices = []                  // 面板上报的诊断信息（最多 20 条），用于「客户端能不能收到审批」这类实验
   let bridgeSeen = 0                // 进来过多少次（诊断用：0 = 事件压根没派到我们这）
 
   function bridgeEnabledNow() {
@@ -1674,6 +1675,7 @@ export function apply(ctx, config) {
           grants: store.grants.filter((grant) => isGrantActive(grant, nowMs())).map((grant) => grantRow(grant, nowMs())),
           panelVersion: panelPing.version,
           panelPingMinutesAgo: panelPing.at === 0 ? null : Math.floor(Math.max(0, nowMs() - panelPing.at) / 60000),
+          panelNotices: panelNotices.slice(-10),
           bridgeSeen,
         })
       } catch (error) {
@@ -1822,12 +1824,49 @@ export function apply(ctx, config) {
         for await (const chunk of req) chunks.push(chunk)
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
         panelPing = { at: nowMs(), version: String(body.version ?? '').slice(0, 40) }
+        if (body.notice !== undefined) {
+          const notice = String(body.notice).slice(0, 400)
+          panelNotices.push({ ts: nowMs(), text: notice })
+          if (panelNotices.length > 20) panelNotices.splice(0, panelNotices.length - 20)
+          audit('client', 'panel-notice', null, { text: notice })
+        }
         return send(200, { ok: true, version: panelPing.version })
       } catch (error) {
         return send(500, { ok: false, error: error instanceof Error ? error.message : String(error) })
       }
     },
   }), 'session-bus: panel-ping route')
+
+  // 让宿主重新发布本包的客户端 bundle（clientModules.rebuilt 是宿主 HMR watch 的登记钩子）。
+  // 用途：改了 panel.js 之后不必重启应用，发一次这个请求让页面把新模块换上来。
+  ctx.effect(() => ctx.webServer?.register?.({
+    kind: 'exact',
+    path: '/dsh-session-bus/api/reload-panel',
+    handler: async (req, res) => {
+      const send = (status, body) => {
+        res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(JSON.stringify(body))
+      }
+      if (!trusted(req)) return send(403, { ok: false, error: '仅本机页面可用' })
+      const origin = String(req.headers?.origin ?? '')
+      if (origin !== '' && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) {
+        return send(403, { ok: false, error: '跨站请求被拒绝' })
+      }
+      if (req.method !== 'POST') return send(405, { ok: false, error: 'POST only' })
+      const modules = ctx.get('clientModules')
+      if (modules === undefined || typeof modules.rebuilt !== 'function') {
+        return send(501, { ok: false, error: '本机宿主的 clientModules 没有 rebuilt，只能重启应用来换面板' })
+      }
+      try {
+        const rev = modules.rebuilt('@ruoy/dsh-session-bus')
+        audit('panel', 'reload-panel', '@ruoy/dsh-session-bus', { rev: rev ?? null })
+        saveStore(store)
+        return send(200, { ok: true, rev: rev ?? null, hint: '已请求宿主重新发布 bundle；页面上的 HMR 接收器会在下次刷新时换模块。' })
+      } catch (error) {
+        return send(500, { ok: false, error: errorText(error) })
+      }
+    },
+  }), 'session-bus: reload-panel route')
 
   ctx.effect(() => ctx.webServer?.register?.({
     kind: 'exact',

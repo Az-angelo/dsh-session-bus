@@ -17,7 +17,7 @@ window.__ModuleLoader__.load({
     const PANEL_PING_ROUTE = '/dsh-session-bus/api/panel-ping'
     // 改客户端代码时把这里一起改：宿主 /api/state 的 panelVersion 会回显它，
     // 用来确认「Ctrl+R 之后到底加载的是不是新面板」。
-    const PANEL_VERSION = '0.3.0'
+    const PANEL_VERSION = '0.3.1'
 
     const DICT = {
       zh: {
