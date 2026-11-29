@@ -11,6 +11,9 @@ window.__ModuleLoader__.load({
     const KIND = 'session-bus'
     const STATE_ROUTE = '/dsh-session-bus/api/state'
     const SEND_ROUTE = '/dsh-session-bus/api/send'
+    const APPROVALS_ROUTE = '/dsh-session-bus/api/approvals'
+    const APPROVE_ROUTE = '/dsh-session-bus/api/approve'
+    const REVOKE_ROUTE = '/dsh-session-bus/api/revoke-grant'
 
     const DICT = {
       zh: {
@@ -35,6 +38,16 @@ window.__ModuleLoader__.load({
         search: '搜索会话或消息…',
         unreadTotal: '未读',
         replyTo: '回复',
+        approvals: '待批（需要你点）',
+        grants: '授权（到期自动撤销）',
+        allow: '允许',
+        deny: '拒绝',
+        revokeGrant: '撤销',
+        jump: '去那个会话',
+        bridgeOff: '面板没开时审批直接按默认处理（fail closed）',
+        approveFailed: '提交失败',
+        noApprovals: '现在没有待批的审批。',
+        noGrants: '现在没有生效的授权。',
       },
       en: {
         open: 'Session bus',
@@ -58,6 +71,16 @@ window.__ModuleLoader__.load({
         search: 'Search sessions or messages…',
         unreadTotal: 'unread',
         replyTo: 'reply',
+        approvals: 'Pending approvals',
+        grants: 'Grants (auto-revoke on expiry)',
+        allow: 'Allow',
+        deny: 'Deny',
+        revokeGrant: 'Revoke',
+        jump: 'Open session',
+        bridgeOff: 'With the panel closed, approvals fall back to the default answerer',
+        approveFailed: 'Submit failed',
+        noApprovals: 'No pending approvals.',
+        noGrants: 'No active grants.',
       },
     }
 
@@ -251,6 +274,35 @@ window.__ModuleLoader__.load({
       return state
     }
 
+    // 跨会话审批看板：轮询宿主侧的「挂起的审批」。这个请求同时是心跳——
+    // 面板关掉就不再轮询，宿主就不会为我们挂起任何审批（原有 fail-closed 行为不变）。
+    function useBusApprovals(reloadToken) {
+      const [state, setState] = React.useState({ pending: [], bridge: false, error: null })
+      React.useEffect(() => {
+        let alive = true
+        const controller = new AbortController()
+        const load = async () => {
+          try {
+            const response = await fetch(APPROVALS_ROUTE, { credentials: 'same-origin', signal: controller.signal })
+            const body = await response.json()
+            if (!alive) return
+            setState({ pending: Array.isArray(body.pending) ? body.pending : [], bridge: body.bridge === true, error: body.ok ? null : (body.error ?? t('error')) })
+          } catch (error) {
+            if (!alive || controller.signal.aborted) return
+            setState((prev) => ({ ...prev, error: String(error?.message ?? error) }))
+          }
+        }
+        void load()
+        const timer = setInterval(load, 3000)
+        return () => {
+          alive = false
+          controller.abort()
+          clearInterval(timer)
+        }
+      }, [reloadToken])
+      return state
+    }
+
     function formatTime(ts) {
       if (!ts) return ''
       try {
@@ -264,6 +316,7 @@ window.__ModuleLoader__.load({
       const sessionId = props.sessionId
       const [reloadToken, setReloadToken] = React.useState(0)
       const { loading, error, data } = useBusState(sessionId, reloadToken)
+      const approvals = useBusApprovals(reloadToken)
       const [target, setTarget] = React.useState('')
       const [draft, setDraft] = React.useState('')
       const [sending, setSending] = React.useState(false)
@@ -317,6 +370,51 @@ window.__ModuleLoader__.load({
           setSending(false)
         }
       }, [draft, sessionId, target])
+
+      // 审批：允许 / 拒绝 → 宿主侧的 waterfall 句柄（不是 $events/result，那个要浏览器自己的 clientId）
+      const doApprove = React.useCallback(async (id, decision) => {
+        setSendError('')
+        try {
+          const response = await fetch(APPROVE_ROUTE, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ id, decision }),
+          })
+          const body = await response.json()
+          if (!body.ok) setSendError(`${t('approveFailed')}: ${body.error ?? ''}`)
+          setReloadToken((n) => n + 1)
+        } catch (failure) {
+          setSendError(`${t('approveFailed')}: ${String(failure?.message ?? failure)}`)
+        }
+      }, [])
+
+      const doRevoke = React.useCallback(async (id) => {
+        setSendError('')
+        try {
+          const response = await fetch(REVOKE_ROUTE, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ id }),
+          })
+          const body = await response.json()
+          if (!body.ok) setSendError(body.error ?? t('error'))
+          setReloadToken((n) => n + 1)
+        } catch (failure) {
+          setSendError(String(failure?.message ?? failure))
+        }
+      }, [])
+
+      // 只看不动地跳到那个会话（宿主没把审批句柄交给面板时用这个）
+      const jumpTo = React.useCallback((id) => {
+        try {
+          const workspace = busCtx?.get?.('uiWorkspace')
+          if (workspace && typeof workspace.openSession === 'function') workspace.openSession(id)
+        } catch (failure) {
+          console.warn('session-bus: 打开会话失败', failure)
+        }
+      }, [])
 
       const needle = search.trim().toLowerCase()
       const sessionsShown = needle
@@ -377,6 +475,49 @@ window.__ModuleLoader__.load({
           sendError ? h('span', { style: styles.error }, sendError) : null,
         ),
       ))
+
+      // 待批：① 宿主挂起、面板可直接拍的 → 允许/拒绝；② 别的会话里在等、我们没句柄的 → 去那个会话
+      const bridged = approvals.pending ?? []
+      const waiting = sessions.filter((row) => (row.pendingApprovals ?? 0) > 0 && !bridged.some((item) => item.sessionId === row.id))
+      children.push(h('div', { key: 'at2', style: styles.sectionTitle }, `${t('approvals')} · ${bridged.length + waiting.length}`))
+      if (bridged.length === 0 && waiting.length === 0) {
+        children.push(h('div', { key: 'aempty', style: styles.meta }, t('noApprovals')))
+      }
+      for (const item of bridged) {
+        children.push(h('div', { key: `ap-${item.id}`, style: styles.msg },
+          h('div', { style: styles.meta }, `${item.sessionTitle || String(item.sessionId).slice(0, 8)} · ${item.toolName} · ${item.waitingMinutes}m`),
+          h('div', { style: styles.msgText }, item.reason || item.en || ''),
+          h('div', { style: styles.sendRow },
+            h('button', { type: 'button', style: styles.tinyButton, onClick: () => { void doApprove(item.id, 'allow') } }, t('allow')),
+            h('button', { type: 'button', style: styles.tinyButton, onClick: () => { void doApprove(item.id, 'deny') } }, t('deny')),
+          ),
+        ))
+      }
+      for (const row of waiting) {
+        children.push(h('div', { key: `aw-${row.id}`, style: styles.msg },
+          h('div', { style: styles.meta }, `${row.title} · ${t('pendingApproval')} ${row.pendingApprovals}`),
+          h('div', { style: styles.sendRow },
+            h('button', { type: 'button', style: styles.tinyButton, onClick: () => jumpTo(row.id) }, t('jump')),
+          ),
+        ))
+      }
+
+      // 授权台账：目录授权带倒计时，可直接撤销
+      const grants = data?.grants ?? []
+      children.push(h('div', { key: 'gt', style: styles.sectionTitle }, `${t('grants')} · ${grants.length}`))
+      if (grants.length === 0) children.push(h('div', { key: 'gempty', style: styles.meta }, t('noGrants')))
+      for (const grant of grants) {
+        const remain = grant.remainingMinutes === null || grant.remainingMinutes === undefined
+          ? '—'
+          : `${grant.remainingMinutes}m`
+        children.push(h('div', { key: `g-${grant.id}`, style: styles.msg },
+          h('div', { style: styles.meta },
+            `${String(grant.sessionId).slice(0, 8)} · ${grant.kind} · ${remain}${grant.dir ? ` · ${grant.dir}` : ''}`),
+          h('div', { style: styles.sendRow },
+            h('button', { type: 'button', style: styles.tinyButton, onClick: () => { void doRevoke(grant.id) } }, t('revokeGrant')),
+          ),
+        ))
+      }
 
       children.push(h('div', { key: 'mt', style: styles.sectionTitle }, `${t('messages')} · ${messages.length}`))
       if (messages.length === 0) children.push(h('div', { key: 'empty', style: styles.meta }, t('empty')))

@@ -233,6 +233,7 @@ node test/core.test.mjs   # 74 个用例（纯逻辑 + 打包一致性 + 语法�
 
 ## 变更记录
 
+- **0.3.0** — 跨会话审批看板（宿主侧：`/api/approvals`、`/api/approve`、`/api/revoke-grant`；面板：待批区 + 授权倒计时 + 撤销）。**面板改动要重启应用才生效**；浏览器认领的审批目前只能跳过去处理（原因见 `SESSION-BUS-UPGRADE.md` §8.15）
 - **0.2.9** — `sessions_dispatch`（派给已有会话）+ 台账升级：真取消、失败重发一次、同目标同 prompt 去重、`budget.maxCalls` 计数、结束汇总产物
 - **0.2.8** — `sessions_permission` 三档（目录授权带 TTL / 会话级审批开启 / 对话式确认），全程走宿主审批、不代批；授权台账 + 到期自动撤销
 - **0.2.7** — `sessions_create`（原生建会话 + 首投 + 自动回报，默认关、每日上限）、`sessions_tasks` 台账、状态机（含卡审批/超时/失败回收）、`/api/settings` 运行时开关、库结构 v2 + 迁移

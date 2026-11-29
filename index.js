@@ -33,6 +33,11 @@ const DEFAULTS = {
   createDailyLimit: 5,
   createFirstMessageTimeoutMs: 5 * 60 * 1000,
   createMaxLifetimeMs: 6 * 60 * 60 * 1000,
+  // 跨会话审批桥：面板开着时，把「没有客户端在看着」的审批挂住，等你在面板里点允许/拒绝。
+  // 面板没开 → 完全不动（原有 fail-closed 行为不变）。
+  approvalBridge: true,
+  approvalBridgeMaxWaitMs: 10 * 60 * 1000,
+  panelHeartbeatMs: 15 * 1000,
 }
 
 function nowMs() {
@@ -427,6 +432,7 @@ export function apply(ctx, config) {
       try { supervisionTick() } catch (error) { ctx.logger?.warn?.(`session-bus: 监督轮询异常 ${String(error)}`) }
       try { taskTick() } catch (error) { ctx.logger?.warn?.(`session-bus: 派活台账轮询异常 ${String(error)}`) }
       try { permissionTick() } catch (error) { ctx.logger?.warn?.(`session-bus: 权限台账轮询异常 ${String(error)}`) }
+      try { approvalTick() } catch (error) { ctx.logger?.warn?.(`session-bus: 审批桥轮询异常 ${String(error)}`) }
     }, 15_000)
     if (typeof timer.unref === 'function') timer.unref()
     return () => clearInterval(timer)
@@ -1205,6 +1211,82 @@ export function apply(ctx, config) {
     }
   }
 
+  // ---- 跨会话审批桥 -----------------------------------------------------
+  // 事实（2026-11-30 核实）：approval/asked 事件里**没有 clientId**（只有 id/toolName/callId/reason），
+  // 所以 §8.3 设想的「宿主读事件拿 clientId → 面板 POST $events/result」这条路走不通。
+  // 真正的宿主接缝是 approval/request 的 **waterfall**：
+  //   'approval/request'(agent, req, next) —— 返回 outcome = 认领；调 next() = 交给下一个 answerer。
+  // 我们排在 GUI 之后（后挂载），所以只会在「GUI 答不了」时被调用，天然不抢卡。
+  // 再加一道门：只有面板在轮询（活着）时才挂住请求，否则原样 next()，行为不变。
+
+  const bridgePending = new Map()   // id -> { id, sessionId, toolName, reason, createdAt, resolve }
+  let panelSeenAt = 0
+  let bridgeSeen = 0                // 进来过多少次（诊断用：0 = 事件压根没派到我们这）
+
+  function bridgeEnabledNow() {
+    const override = store.settings?.approvalBridge
+    return typeof override === 'boolean' ? override : cfg.approvalBridge === true
+  }
+
+  function panelAlive() {
+    return panelSeenAt > 0 && nowMs() - panelSeenAt < cfg.panelHeartbeatMs * 2
+  }
+
+  function onApprovalRequest(req, next) {
+    const downstream = Promise.resolve().then(() => next())
+    const sessionId = String(req?.agent?.session?.id ?? req?.agent?.id ?? '')
+    bridgeSeen += 1
+    const enabled = bridgeEnabledNow()
+    const alive = panelAlive()
+    if (!enabled || !alive) {
+      audit('system', 'approval-skip', sessionId, { enabled, alive, toolName: String(req?.toolName ?? '') })
+      saveStore(store)
+      return downstream
+    }
+    try {
+      const entry = {
+        id: `appr-${randomUUID().slice(0, 8)}`,
+        sessionId,
+        toolName: String(req?.toolName ?? ''),
+        reason: String(req?.reason ?? ''),
+        displayReason: req?.displayReason ?? null,
+        createdAt: nowMs(),
+        resolve: null,
+      }
+      const bridged = new Promise((resolve) => { entry.resolve = resolve })
+      bridgePending.set(entry.id, entry)
+      audit('system', 'approval-bridged', sessionId, { id: entry.id, toolName: entry.toolName })
+      saveStore(store)
+      const cleanup = () => { bridgePending.delete(entry.id) }
+      return Promise.race([downstream.finally(cleanup), bridged.finally(cleanup)])
+    } catch (error) {
+      ctx.logger?.warn?.(`session-bus: 审批桥异常，回落到默认 answerer：${errorText(error)}`)
+      return downstream
+    }
+  }
+
+  // 关键：审批事件是按 agent scope 派的（scopeTarget(agent, agent)）。插件挂在 profile 下，
+  // 和 agent 是兄弟，**收不到**——必须挂到根上下文（agent scope 的祖先）才听得到。
+  // 本轮实测：挂在 ctx 上 pending 永远是 0；挂 ctx.root 才拿到。
+  ctx.effect(() => {
+    const target = ctx.root ?? ctx
+    return target.on('approval/request', onApprovalRequest)
+  }, 'session-bus: approval bridge')
+
+  /** 15 秒一拍：超时没等到人的挂起审批放回去（fail closed），不无限挂着。 */
+  function approvalTick() {
+    const now = nowMs()
+    let changed = false
+    for (const entry of [...bridgePending.values()]) {
+      if (now - entry.createdAt < cfg.approvalBridgeMaxWaitMs) continue
+      bridgePending.delete(entry.id)
+      try { entry.resolve('unavailable') } catch { /* 已被消费 */ }
+      audit('system', 'approval-bridge-timeout', entry.sessionId, { id: entry.id })
+      changed = true
+    }
+    if (changed) saveStore(store)
+  }
+
   // ---- 工具 -----------------------------------------------------------
 
   function resolveTargetRow(query, rows) {
@@ -1682,6 +1764,120 @@ export function apply(ctx, config) {
       }
     },
   }), 'session-bus: settings route')
+
+  // 面板的跨会话审批看板：列待批 + 一键允许/拒绝（走 approval/request 的 waterfall 句柄，不碰 $events/result）
+  ctx.effect(() => ctx.webServer?.register?.({
+    kind: 'exact',
+    path: '/dsh-session-bus/api/approvals',
+    handler: async (req, res) => {
+      const send = (status, body) => {
+        res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(JSON.stringify(body))
+      }
+      if (!trusted(req)) return send(403, { ok: false, error: '仅本机页面可读' })
+      if (req.method !== 'GET') return send(405, { ok: false, error: 'GET only' })
+      // 面板每 3 秒轮询一次 → 这个时间戳就是「面板还开着」的心跳；关掉面板就不再挂起任何审批
+      panelSeenAt = nowMs()
+      try {
+        const now = nowMs()
+        const rows = await allRows(undefined)
+        const titleById = new Map(rows.map((row) => [row.id, row.title]))
+        return send(200, {
+          ok: true,
+          bridge: bridgeEnabledNow(),
+          pending: [...bridgePending.values()].map((entry) => ({
+            id: entry.id,
+            sessionId: entry.sessionId,
+            sessionTitle: titleById.get(entry.sessionId) ?? '',
+            toolName: entry.toolName,
+            reason: entry.reason,
+            en: entry.displayReason?.en ?? '',
+            waitingMinutes: Math.floor(Math.max(0, now - entry.createdAt) / 60000),
+          })),
+        })
+      } catch (error) {
+        return send(500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  }), 'session-bus: approvals route')
+
+  ctx.effect(() => ctx.webServer?.register?.({
+    kind: 'exact',
+    path: '/dsh-session-bus/api/approve',
+    handler: async (req, res) => {
+      const send = (status, body) => {
+        res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(JSON.stringify(body))
+      }
+      if (!trusted(req)) return send(403, { ok: false, error: '仅本机页面可用' })
+      // 批准是「有后果」的动作：只允许同源页面来点（跨源 POST 会被这里挡掉）
+      const origin = String(req.headers?.origin ?? '')
+      if (origin !== '' && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) {
+        return send(403, { ok: false, error: '跨站请求被拒绝' })
+      }
+      if (req.method !== 'POST') return send(405, { ok: false, error: 'POST only' })
+      try {
+        const chunks = []
+        for await (const chunk of req) chunks.push(chunk)
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+        const id = String(body.id ?? '')
+        const decision = body.decision === 'allow' ? 'allowed-once' : body.decision === 'deny' ? 'rejected' : null
+        if (!id || decision === null) return send(400, { ok: false, error: '需要 id 与 decision: "allow" | "deny"' })
+        const entry = bridgePending.get(id)
+        if (entry === undefined) return send(404, { ok: false, error: '这条审批已经不在了（可能已被处理、已超时，或原会话已结束）' })
+        bridgePending.delete(id)
+        entry.resolve(decision)
+        audit('panel', 'approval-decide', entry.sessionId, { id, decision, toolName: entry.toolName })
+        saveStore(store)
+        return send(200, { ok: true, id, decision })
+      } catch (error) {
+        return send(500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  }), 'session-bus: approve route')
+
+  // 面板的「授权」区：撤销一条授权（收紧动作，不需要再弹审批）
+  ctx.effect(() => ctx.webServer?.register?.({
+    kind: 'exact',
+    path: '/dsh-session-bus/api/revoke-grant',
+    handler: async (req, res) => {
+      const send = (status, body) => {
+        res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(JSON.stringify(body))
+      }
+      if (!trusted(req)) return send(403, { ok: false, error: '仅本机页面可用' })
+      const origin = String(req.headers?.origin ?? '')
+      if (origin !== '' && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) {
+        return send(403, { ok: false, error: '跨站请求被拒绝' })
+      }
+      if (req.method !== 'POST') return send(405, { ok: false, error: 'POST only' })
+      try {
+        const chunks = []
+        for await (const chunk of req) chunks.push(chunk)
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+        const id = String(body.id ?? '')
+        const grant = store.grants.find((row) => row.id === id)
+        if (grant === undefined) return send(404, { ok: false, error: `找不到授权 ${id}` })
+        if (grant.status !== 'active') return send(409, { ok: false, error: `这条授权已经 ${grant.status}` })
+        disposeGrant(grant)
+        let policyNote = ''
+        if (grant.kind === 'ask') {
+          const agent = ctx.agents.get(grant.sessionId)
+          const approval = ctx.get('approval')
+          if (agent !== undefined && typeof approval?.setPolicy === 'function') {
+            try { approval.setPolicy(agent, grant.previousPolicy ?? 'ask') } catch (error) { policyNote = `策略回落失败：${errorText(error)}` }
+          }
+        }
+        grant.status = 'revoked'
+        grant.endedAt = nowMs()
+        audit('panel', 'permission-revoke', grant.sessionId, { grantId: grant.id, kind: grant.kind })
+        saveStore(store)
+        return send(200, { ok: true, id: grant.id, ...(policyNote ? { note: policyNote } : {}) })
+      } catch (error) {
+        return send(500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  }), 'session-bus: revoke-grant route')
 
   ctx.systemPrompt?.section?.({
     name: 'dsh-session-bus:bus',
