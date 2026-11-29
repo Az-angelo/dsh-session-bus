@@ -1221,6 +1221,7 @@ export function apply(ctx, config) {
 
   const bridgePending = new Map()   // id -> { id, sessionId, toolName, reason, createdAt, resolve }
   let panelSeenAt = 0
+  let panelPing = { at: 0, version: '' }   // 客户端半边自报的版本 + 心跳（用来判断「新面板到底上没上」）
   let bridgeSeen = 0                // 进来过多少次（诊断用：0 = 事件压根没派到我们这）
 
   function bridgeEnabledNow() {
@@ -1671,6 +1672,9 @@ export function apply(ctx, config) {
             line: taskSummary(task, nowMs()),
           })),
           grants: store.grants.filter((grant) => isGrantActive(grant, nowMs())).map((grant) => grantRow(grant, nowMs())),
+          panelVersion: panelPing.version,
+          panelPingMinutesAgo: panelPing.at === 0 ? null : Math.floor(Math.max(0, nowMs() - panelPing.at) / 60000),
+          bridgeSeen,
         })
       } catch (error) {
         return send(500, { ok: false, error: error instanceof Error ? error.message : String(error) })
@@ -1785,6 +1789,7 @@ export function apply(ctx, config) {
         return send(200, {
           ok: true,
           bridge: bridgeEnabledNow(),
+          panel: { version: panelPing.version, at: panelPing.at },
           pending: [...bridgePending.values()].map((entry) => ({
             id: entry.id,
             sessionId: entry.sessionId,
@@ -1800,6 +1805,29 @@ export function apply(ctx, config) {
       }
     },
   }), 'session-bus: approvals route')
+
+  // 客户端半边的版本握手：面板一挂载就报一次版本，宿主据此判断「新面板到底上没上」
+  ctx.effect(() => ctx.webServer?.register?.({
+    kind: 'exact',
+    path: '/dsh-session-bus/api/panel-ping',
+    handler: async (req, res) => {
+      const send = (status, body) => {
+        res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(JSON.stringify(body))
+      }
+      if (!trusted(req)) return send(403, { ok: false, error: '仅本机页面可用' })
+      if (req.method !== 'POST') return send(405, { ok: false, error: 'POST only' })
+      try {
+        const chunks = []
+        for await (const chunk of req) chunks.push(chunk)
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+        panelPing = { at: nowMs(), version: String(body.version ?? '').slice(0, 40) }
+        return send(200, { ok: true, version: panelPing.version })
+      } catch (error) {
+        return send(500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  }), 'session-bus: panel-ping route')
 
   ctx.effect(() => ctx.webServer?.register?.({
     kind: 'exact',

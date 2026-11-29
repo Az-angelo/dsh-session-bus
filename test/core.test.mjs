@@ -758,6 +758,16 @@ test('授权到期判定与摘要：TTL 到了就不算 active，长期授权不
   assert.match(permissionGrantSummary({ ...ttl, status: 'revoked' }, now), /revoked/)
 })
 
+test('index.js：面板版本握手（panel-ping 路由 + state 回显）', () => {
+  const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  assert.match(source, /path: '\/dsh-session-bus\/api\/panel-ping'/)
+  assert.match(source, /panelVersion/)
+  const panel = readFileSync(new URL('../panel.js', import.meta.url), 'utf8')
+  assert.match(panel, /const PANEL_VERSION = '/)
+  assert.match(panel, /PANEL_PING_ROUTE/)
+  assert.match(panel, /setInterval\(ping, 60000\)/)
+})
+
 test('index.js：sessions_permission 真的走宿主审批，且不自己改沙箱模式', () => {
   const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
   assert.match(source, /name: 'sessions_permission'/)

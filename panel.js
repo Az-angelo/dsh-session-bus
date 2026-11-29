@@ -14,6 +14,10 @@ window.__ModuleLoader__.load({
     const APPROVALS_ROUTE = '/dsh-session-bus/api/approvals'
     const APPROVE_ROUTE = '/dsh-session-bus/api/approve'
     const REVOKE_ROUTE = '/dsh-session-bus/api/revoke-grant'
+    const PANEL_PING_ROUTE = '/dsh-session-bus/api/panel-ping'
+    // 改客户端代码时把这里一起改：宿主 /api/state 的 panelVersion 会回显它，
+    // 用来确认「Ctrl+R 之后到底加载的是不是新面板」。
+    const PANEL_VERSION = '0.3.0'
 
     const DICT = {
       zh: {
@@ -726,6 +730,24 @@ window.__ModuleLoader__.load({
           id: 'session-bus-open',
           order: 90,
         }, OpenButton)), 'session-bus: open button')
+
+        // 版本握手：面板一挂载就报版本，之后每分钟一次。
+        // 宿主侧 /api/state 的 panelVersion / panelPingMinutesAgo 就是「新面板到底上没上」的判据。
+        ctx.effect(() => {
+          const ping = () => {
+            try {
+              void fetch(PANEL_PING_ROUTE, {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ version: PANEL_VERSION }),
+              }).catch(() => {})
+            } catch { /* 上报失败不影响面板 */ }
+          }
+          ping()
+          const timer = setInterval(ping, 60000)
+          return () => clearInterval(timer)
+        }, 'session-bus: panel ping')
       },
     }
   },
