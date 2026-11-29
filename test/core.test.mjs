@@ -320,3 +320,14 @@ test('cordis.patch.yml 的行 name 必须等于 package.json 的 name', () => {
       `patch 行 name (${n}) 与包名 (${manifest.name}) 不一致：宿主会去加载一个不存在的包`)
   }
 })
+
+// 事故 3（2026-11-29）：改 panel.js 时少了一个右括号，node --check 报错，
+// 但当时的测试全绿（测试只做正则检查，不解析源码）→ 坏版本差点被发布。
+// 用 vm.Script 做纯语法校验：不执行代码，不依赖 window/React。
+test('panel.js / index.js 语法可解析（不执行）', async () => {
+  const { Script } = await import('node:vm')
+  for (const file of ['../panel.js', '../index.js']) {
+    const src = readFileSync(new URL(file, import.meta.url), 'utf8')
+    assert.doesNotThrow(() => new Script(src, { filename: file }), `${file} 语法错误`)
+  }
+})
