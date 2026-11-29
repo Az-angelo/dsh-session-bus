@@ -219,12 +219,16 @@ window.__ModuleLoader__.load({
     function useBusState(sessionId, reloadToken) {
       const [state, setState] = React.useState({ loading: true, error: null, data: null })
       React.useEffect(() => {
-        if (!sessionId) return undefined
         let alive = true
         const controller = new AbortController()
         const load = async () => {
           try {
-            const response = await fetch(`${STATE_ROUTE}?session=${encodeURIComponent(sessionId)}`, {
+            // 浮层槽（root scope）不会注入 sessionId，此时取全量即可——
+            // 路由本身允许不带 session 参数（返回全部会话 + 汇总）。
+            const url = sessionId
+              ? `${STATE_ROUTE}?session=${encodeURIComponent(sessionId)}`
+              : STATE_ROUTE
+            const response = await fetch(url, {
               credentials: 'same-origin',
               signal: controller.signal,
             })
@@ -475,23 +479,67 @@ window.__ModuleLoader__.load({
       return h('div', {
         style: {
           position: 'fixed',
-          inset: '0',
-          zIndex: 60,
+          // 顶部让出 44px：右上角是窗口的最小化/最大化/关闭，不能盖住。
+          top: '44px',
+          right: '0',
+          bottom: '0',
+          zIndex: 40,
           display: 'flex',
           justifyContent: 'flex-end',
-          background: 'rgba(0,0,0,0.28)',
+          background: 'rgba(0, 0, 0, 0.18)',
         },
         onClick: (event) => { if (event.target === event.currentTarget) setOpen(false) },
       }, h('div', {
         style: {
           width: 'min(420px, 92vw)',
           height: '100%',
-          overflowY: 'auto',
-          background: 'var(--dsh-surface, #1e1f22)',
-          borderLeft: '1px solid var(--dsh-border, #3a3d42)',
-          boxShadow: '-8px 0 24px rgba(0,0,0,0.35)',
+          display: 'flex',
+          flexDirection: 'column',
+          overflow: 'hidden',
+          // 用宿主真实主题变量（--dsw-alias-*）。之前写成 --dsh-surface 不存在，
+          // 于是落到深色兜底，浅色主题下就是一块黑的。
+          background: 'var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-layer-1, #ffffff))',
+          color: 'var(--dsw-alias-label-primary, #1b1b1b)',
+          borderLeft: '1px solid var(--dsw-alias-border-l1, #d9d9d9)',
+          borderTopLeftRadius: '10px',
+          boxShadow: '-8px 0 24px rgba(0, 0, 0, 0.18)',
         },
-      }, h(BusPanel)))
+      }, [
+        // 顶部操作条：标题 + 关闭
+        h('div', {
+          key: 'bar',
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '8px',
+            padding: '8px 12px',
+            borderBottom: '1px solid var(--dsw-alias-border-l1, #d9d9d9)',
+            flex: '0 0 auto',
+          },
+        }, [
+          h('span', { key: 'title', style: { fontSize: '12px', fontWeight: 600 } }, t('open')),
+          h('button', {
+            key: 'close',
+            type: 'button',
+            onClick: () => setOpen(false),
+            title: '关闭',
+            style: {
+              border: '0 none',
+              background: 'transparent',
+              color: 'var(--dsw-alias-label-secondary, #666)',
+              cursor: 'pointer',
+              fontSize: '14px',
+              lineHeight: 1,
+              padding: '2px 6px',
+              borderRadius: '6px',
+              appearance: 'none',
+            },
+          }, '×'),
+        ]),
+        h('div', { key: 'body', style: { flex: '1 1 auto', minHeight: '0', overflowY: 'auto' } },
+          h(BusPanel)),
+      ])
     }
 
     return {
