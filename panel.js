@@ -539,7 +539,7 @@ window.__ModuleLoader__.load({
         ]),
         h('div', { key: 'body', style: { flex: '1 1 auto', minHeight: '0', overflowY: 'auto' } },
           h(BusPanel)),
-      ])
+      ]))
     }
 
     return {
