@@ -26,7 +26,9 @@
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
-    "./client": "./panel.js",
+    "./client": {
+      "default": "./panel.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -48,14 +50,18 @@
     "test": "node test/core.test.mjs"
   },
   "dsh": {
+    "engines": {
+      "dsh": ">=0.2.2-rc.5"
+    },
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
     "client": {
       "platform": "web",
-      "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-sidebar-right"
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-layout"
       ]
     }
   }

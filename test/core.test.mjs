@@ -298,8 +298,10 @@ test('package.json 声明了客户端入口，且文件存在', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   const client = manifest.dsh?.client
   assert.ok(client, 'package.json 缺少 dsh.client（浏览器半边不会被下发）')
-  const entry = client.entry ?? manifest.exports?.['./client']
-  assert.ok(entry, 'dsh.client 没有入口')
+  // 入口既可能是字符串（"./panel.js"），也可能是 exports 条件对象（{ default: "./panel.js" }）。
+  const rawEntry = client.entry ?? manifest.exports?.['./client']
+  const entry = typeof rawEntry === 'string' ? rawEntry : rawEntry?.default
+  assert.ok(entry, 'dsh.client 没有可用入口')
   const rel = String(entry).replace(/^\.\//, '')
   assert.doesNotThrow(() => readFileSync(new URL(`../${rel}`, import.meta.url)),
     `客户端入口 ${rel} 不存在`)
