@@ -306,3 +306,17 @@ test('package.json 声明了客户端入口，且文件存在', () => {
   assert.doesNotThrow(() => readFileSync(new URL(`../${rel}`, import.meta.url)),
     `客户端入口 ${rel} 不存在`)
 })
+
+// 事故 2（2026-11-29）：包名为了发 npm 加了 scope，但 cordis.patch.yml 里
+// `name:` 还是旧包名 dsh-session-bus → 宿主按 patch 行去加载，找不到包；
+// 表现为「宿主 API 正常、客户端半边完全不出现」，且没有任何报错。
+test('cordis.patch.yml 的行 name 必须等于 package.json 的 name', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+  const names = [...patch.matchAll(/^\s*name:\s*['"]?([^'"\s]+)['"]?\s*$/gm)].map((m) => m[1])
+  assert.ok(names.length > 0, 'cordis.patch.yml 里找不到 name 行')
+  for (const n of names) {
+    assert.equal(n, manifest.name,
+      `patch 行 name (${n}) 与包名 (${manifest.name}) 不一致：宿主会去加载一个不存在的包`)
+  }
+})
