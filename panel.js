@@ -18,7 +18,7 @@ window.__ModuleLoader__.load({
     const PANEL_PING_ROUTE = '/dsh-session-bus/api/panel-ping'
     // 改客户端代码时把这里一起改：宿主 /api/state 的 panelVersion 会回显它，
     // 用来确认「Ctrl+R 之后到底加载的是不是新面板」。
-    const PANEL_VERSION = '0.3.8'
+    const PANEL_VERSION = '0.3.9'
 
     /** 往宿主上报一条诊断（用 panel-ping 的 notice 字段，宿主侧 /api/state.panelNotices 可见）。 */
     function reportNotice(text) {
@@ -154,7 +154,7 @@ window.__ModuleLoader__.load({
       },
       sectionTitleText: { flex: '1 1 auto', fontSize: '12px', fontWeight: 600 },
       sectionCount: {
-        fontSize: '10px',
+        fontSize: '12px',
         padding: '1px 6px',
         borderRadius: '999px',
         background: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.16))',
@@ -165,7 +165,7 @@ window.__ModuleLoader__.load({
       scrollBox: { maxHeight: '36vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '2px' },
       chips: { display: 'flex', flexWrap: 'wrap', gap: '6px' },
       chip: {
-        fontSize: '10px',
+        fontSize: '12px',
         padding: '2px 8px',
         borderRadius: '999px',
         background: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.16))',
@@ -206,7 +206,7 @@ window.__ModuleLoader__.load({
         borderRadius: '8px',
         background: 'var(--dsw-alias-brand-primary, #4c8dff)',
         color: 'var(--dsw-alias-bg-base, #1b1b1b)',
-        fontSize: '10px',
+        fontSize: '11px',
       },
       warn: {
         flex: '0 0 auto',
@@ -214,7 +214,7 @@ window.__ModuleLoader__.load({
         borderRadius: '4px',
         background: 'var(--dsw-alias-state-warn-primary, #d9a521)',
         color: 'var(--dsw-alias-bg-base, #1b1b1b)',
-        fontSize: '10px',
+        fontSize: '11px',
       },
       meta: { color: 'var(--dsw-alias-label-secondary, #a0a0a0)', fontSize: '11px' },
       summaryRow: {
@@ -532,7 +532,7 @@ window.__ModuleLoader__.load({
       // 一键切预设：不依赖那个只有三档的沙箱快关
       if (sessionId && presetOptions.length > 0) {
         children.push(h('div', { key: 'presets', style: styles.chips },
-          h('span', { key: 'lb', style: styles.meta }, '权限：'),
+          
           ...presetOptions.map((option) => h('button', {
             key: `pp-${option.name}`,
             type: 'button',
