@@ -17,7 +17,21 @@ window.__ModuleLoader__.load({
     const PANEL_PING_ROUTE = '/dsh-session-bus/api/panel-ping'
     // 改客户端代码时把这里一起改：宿主 /api/state 的 panelVersion 会回显它，
     // 用来确认「Ctrl+R 之后到底加载的是不是新面板」。
-    const PANEL_VERSION = '0.3.1'
+    const PANEL_VERSION = '0.3.2'
+
+    /** 往宿主上报一条诊断（用 panel-ping 的 notice 字段，宿主侧 /api/state.panelNotices 可见）。 */
+    function reportNotice(text) {
+      try {
+        return fetch(PANEL_PING_ROUTE, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ version: PANEL_VERSION, notice: String(text ?? '').slice(0, 380) }),
+        }).catch(() => {})
+      } catch {
+        return Promise.resolve()
+      }
+    }
 
     const DICT = {
       zh: {
@@ -730,6 +744,34 @@ window.__ModuleLoader__.load({
           id: 'session-bus-open',
           order: 90,
         }, OpenButton)), 'session-bus: open button')
+
+        // 实验（0.3.2）：客户端到底能不能收到别的会话的 approval/request？
+        // 能收到 → 才有资格谈「面板一键批」；同时把 this 上的相关字段上报，看有没有 clientId/eventId。
+        // 无论结果如何都 return next()，不影响内置审批卡。
+        ctx.effect(() => {
+          const remote = ctx.get('remote')
+          if (remote === undefined || typeof remote.$on !== 'function') {
+            void reportNotice('client-remote-unavailable')
+            return () => {}
+          }
+          void reportNotice('client-remote-ok')
+          return remote.$on('approval/request', function approvalObserver(request, next) {
+            try {
+              const read = (pick) => {
+                try { return pick() } catch { return '?' }
+              }
+              const keys = read(() => Object.keys(this ?? {}).join('|'))
+              const eventId = read(() => String(this?.eventId ?? ''))
+              const clientId = read(() => String(this?.clientId ?? ''))
+              const sessionId = read(() => String(request?.agent?.session?.id ?? request?.agent?.id ?? ''))
+              void reportNotice(
+                `client-approval-seen tool=${String(request?.toolName ?? '?')} session=${sessionId.slice(0, 16)} `
+                + `eventId=${eventId.slice(0, 24)} clientId=${clientId.slice(0, 24)} thisKeys=${keys.slice(0, 120)}`,
+              )
+            } catch { /* 上报失败绝不影响审批 */ }
+            return next()
+          })
+        }, 'session-bus: approval observer (experiment)')
 
         // 版本握手：面板一挂载就报版本，之后每分钟一次。
         // 宿主侧 /api/state 的 panelVersion / panelPingMinutesAgo 就是「新面板到底上没上」的判据。
