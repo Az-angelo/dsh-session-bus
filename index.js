@@ -2258,6 +2258,40 @@ export function apply(ctx, config) {
     },
   }), 'session-bus: set-preset route')
 
+  // 面板里的「新建会话」：走和 sessions_create 完全相同的原生创建路径（不是草稿）
+  ctx.effect(() => ctx.webServer?.register?.({
+    kind: 'exact',
+    path: '/dsh-session-bus/api/create-session',
+    handler: async (req, res) => {
+      const send = (status, body) => {
+        res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(JSON.stringify(body))
+      }
+      if (!trusted(req)) return send(403, { ok: false, error: '仅本机页面可用' })
+      const origin = String(req.headers?.origin ?? '')
+      if (origin !== '' && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) {
+        return send(403, { ok: false, error: '跨站请求被拒绝' })
+      }
+      if (req.method !== 'POST') return send(405, { ok: false, error: 'POST only' })
+      try {
+        const chunks = []
+        for await (const chunk of req) chunks.push(chunk)
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+        const from = String(body.from ?? '')
+        if (!from) return send(400, { ok: false, error: '需要 from（发起会话 id）' })
+        const result = await createSessionTask({
+          args: { prompt: String(body.prompt ?? ''), title: String(body.title ?? '') },
+          selfId: from,
+          signal: undefined,
+          agent: ctx.agents.get(from),
+        })
+        return send(result.ok ? 200 : 400, result)
+      } catch (error) {
+        return send(500, { ok: false, error: errorText(error) })
+      }
+    },
+  }), 'session-bus: create-session route')
+
   ctx.effect(() => ctx.webServer?.register?.({
     kind: 'exact',
     path: '/dsh-session-bus/api/approve',

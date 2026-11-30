@@ -15,10 +15,11 @@ window.__ModuleLoader__.load({
     const APPROVE_ROUTE = '/dsh-session-bus/api/approve'
     const REVOKE_ROUTE = '/dsh-session-bus/api/revoke-grant'
     const SET_PRESET_ROUTE = '/dsh-session-bus/api/set-preset'
+    const CREATE_ROUTE = '/dsh-session-bus/api/create-session'
     const PANEL_PING_ROUTE = '/dsh-session-bus/api/panel-ping'
     // 改客户端代码时把这里一起改：宿主 /api/state 的 panelVersion 会回显它，
     // 用来确认「Ctrl+R 之后到底加载的是不是新面板」。
-    const PANEL_VERSION = '0.3.5'
+    const PANEL_VERSION = '0.3.6'
 
     /** 往宿主上报一条诊断（用 panel-ping 的 notice 字段，宿主侧 /api/state.panelNotices 可见）。 */
     function reportNotice(text) {
@@ -485,6 +486,35 @@ window.__ModuleLoader__.load({
       if (loading) children.push(h('div', { key: 'loading', style: styles.meta }, t('loading')))
       if (error) children.push(h('div', { key: 'err', style: styles.error }, `${t('error')}: ${error}`))
 
+      // 新建会话（原生创建，立刻是真会话，不是草稿）
+      const [newTitle, setNewTitle] = React.useState('')
+      const [newPrompt, setNewPrompt] = React.useState('')
+      const [creating, setCreating] = React.useState(false)
+      const doCreate = async () => {
+        if (!sessionId || !newPrompt.trim()) return
+        setCreating(true)
+        setSendError('')
+        try {
+          const response = await fetch(CREATE_ROUTE, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ from: sessionId, prompt: newPrompt.trim(), title: newTitle.trim() }),
+          })
+          const body = await response.json()
+          if (!body.ok) setSendError(body.error ?? t('error'))
+          else {
+            setNewPrompt('')
+            setNewTitle('')
+            setReloadToken((n) => n + 1)
+          }
+        } catch (failure) {
+          setSendError(String(failure?.message ?? failure))
+        } finally {
+          setCreating(false)
+        }
+      }
+
       // 顶部一行：几个关键计数做成 chip + 刷新按钮（不占高度）
       const pendingTotal = sessions.filter((row) => (row.pendingApprovals ?? 0) > 0).length
       const mode = data?.mode ?? null
@@ -527,6 +557,32 @@ window.__ModuleLoader__.load({
           }, '刷新'),
         ),
       ))
+      // 新建会话（原生创建，立刻是真会话，不是草稿）
+      if (sessionId) {
+        children.push(h(Section, { key: 'sec-create', id: 'create', title: '新建会话', count: '' },
+          h('input', {
+            style: styles.search,
+            value: newTitle,
+            placeholder: '会话标题（可空）',
+            onChange: (event) => setNewTitle(event.target.value),
+          }),
+          h('textarea', {
+            style: styles.input,
+            value: newPrompt,
+            placeholder: '第一条任务：写清目标 / 涉及文件 / 验收标准（必填）',
+            onChange: (event) => setNewPrompt(event.target.value),
+          }),
+          h('div', { style: styles.sendRow },
+            h('button', {
+              type: 'button',
+              style: { ...styles.button, ...(creating || !newPrompt.trim() ? styles.buttonDisabled : {}) },
+              disabled: creating || !newPrompt.trim(),
+              onClick: () => { void doCreate() },
+            }, creating ? '创建中…' : '创建并派活'),
+          ),
+        ))
+      }
+
       // 一键切预设：不依赖那个只有三档的沙箱快关
       if (sessionId && presetOptions.length > 0) {
         children.push(h('div', { key: 'presets', style: styles.chips },
