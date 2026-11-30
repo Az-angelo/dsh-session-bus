@@ -45,8 +45,8 @@ const DEFAULTS = {
   // 新建会话的沙箱档：inherit = 跟发起会话一样（默认）；workspace-write = 强制更紧；
   // danger-full-access = 只在发起方本来就是完全权限时才给（不做跨档提权）
   createSandbox: 'inherit',
-  // 新会话自动套的权限预设（客户端下拉写死三档、不读预设表，所以在这里兜）
-  createPreset: 'full-access-ask',
+  // 新会话自动套的权限预设：默认 none（用户要的话自己在面板里点，不自动改）
+  createPreset: 'none',
 }
 
 function nowMs() {
@@ -681,7 +681,7 @@ export function apply(ctx, config) {
    * sessions_create 的实现：校验 → 限额 → 原生创建 → 模型/标题 → 登记台账 → 投首条任务。
    * @returns 与工具一致的返回体
    */
-  async function createSessionTask({ args, selfId, signal, agent: callerAgent }) {
+  async function createSessionTask({ args, selfId, signal, agent: callerAgent, allowEmpty = false }) {
     if (!createEnabledNow()) {
       return {
         ok: false,
@@ -702,9 +702,12 @@ export function apply(ctx, config) {
     // 工作目录：本版本的 Session 把 cwd 放在 header 上（session.cwd 是 undefined，踩过）
     const selfSession = ctx.sessions.get(selfId)
     const selfCwd = selfSession?.header?.cwd ?? selfSession?.cwd ?? callerAgent?.session?.header?.cwd
-    const check = normalizeCreateRequest(args, { defaultCwd: selfCwd })
+    // allowEmpty：面板里「只建会话、不发第一条消息」用（等价于左侧新建，但立刻落地成真会话）
+    const wantsEmpty = allowEmpty === true && String(args?.prompt ?? '').trim() === ''
+    const check = normalizeCreateRequest(wantsEmpty ? { ...args, prompt: '（空会话）' } : args, { defaultCwd: selfCwd })
     if (check.error) return { ok: false, error: check.error }
     const req = check.value
+    if (wantsEmpty) req.prompt = ''
     const cwd = req.cwd ? resolvePath(req.cwd) : selfCwd
 
     // 能落到已有工作区就挂进去：界面里会归到那个工作区下，而不是散在「无工作区」
@@ -798,6 +801,24 @@ export function apply(ctx, config) {
     store.creates.push({ ts: nowMs(), sessionId, taskId: task.id, by: selfId, preset: req.preset || null })
     saveStore(store)
     audit(selfId, 'create', sessionId, { taskId: task.id, preset: req.preset || null, cwd: cwd ?? null })
+
+    // 空会话：建好就返回，不建任务、不投首条（面板里「只建会话」用这条）
+    if (wantsEmpty) {
+      store.tasks.pop()
+      store.creates[store.creates.length - 1] = { ts: nowMs(), sessionId, taskId: null, by: selfId, preset: req.preset || null, empty: true }
+      saveStore(store)
+      return {
+        ok: true,
+        empty: true,
+        sessionId,
+        title: req.title || '',
+        cwd: cwd ?? null,
+        workspaceId: workspaceId ?? null,
+        usedToday: createsToday(),
+        dailyLimit: dailyLimitNow(),
+        hint: '空会话已建好（真会话，不是草稿）：切过去直接说话就行。',
+      }
+    }
 
     const text = taskPromptText({
       taskId: task.id,
@@ -2284,6 +2305,7 @@ export function apply(ctx, config) {
           selfId: from,
           signal: undefined,
           agent: ctx.agents.get(from),
+          allowEmpty: true,
         })
         return send(result.ok ? 200 : 400, result)
       } catch (error) {

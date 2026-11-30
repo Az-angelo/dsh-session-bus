@@ -19,7 +19,7 @@ window.__ModuleLoader__.load({
     const PANEL_PING_ROUTE = '/dsh-session-bus/api/panel-ping'
     // 改客户端代码时把这里一起改：宿主 /api/state 的 panelVersion 会回显它，
     // 用来确认「Ctrl+R 之后到底加载的是不是新面板」。
-    const PANEL_VERSION = '0.3.6'
+    const PANEL_VERSION = '0.3.7'
 
     /** 往宿主上报一条诊断（用 panel-ping 的 notice 字段，宿主侧 /api/state.panelNotices 可见）。 */
     function reportNotice(text) {
@@ -491,7 +491,7 @@ window.__ModuleLoader__.load({
       const [newPrompt, setNewPrompt] = React.useState('')
       const [creating, setCreating] = React.useState(false)
       const doCreate = async () => {
-        if (!sessionId || !newPrompt.trim()) return
+        if (!sessionId) return
         setCreating(true)
         setSendError('')
         try {
@@ -507,6 +507,7 @@ window.__ModuleLoader__.load({
             setNewPrompt('')
             setNewTitle('')
             setReloadToken((n) => n + 1)
+            if (body.sessionId) jumpTo(body.sessionId)
           }
         } catch (failure) {
           setSendError(String(failure?.message ?? failure))
@@ -569,16 +570,16 @@ window.__ModuleLoader__.load({
           h('textarea', {
             style: styles.input,
             value: newPrompt,
-            placeholder: '第一条任务：写清目标 / 涉及文件 / 验收标准（必填）',
+            placeholder: '第一条任务（可空：不填就是建个空会话，切过去自己说话）',
             onChange: (event) => setNewPrompt(event.target.value),
           }),
           h('div', { style: styles.sendRow },
             h('button', {
               type: 'button',
-              style: { ...styles.button, ...(creating || !newPrompt.trim() ? styles.buttonDisabled : {}) },
-              disabled: creating || !newPrompt.trim(),
+              style: { ...styles.button, ...(creating ? styles.buttonDisabled : {}) },
+              disabled: creating,
               onClick: () => { void doCreate() },
-            }, creating ? '创建中…' : '创建并派活'),
+            }, creating ? '创建中…' : (newPrompt.trim() ? '创建并派活' : '只建空会话')),
           ),
         ))
       }
