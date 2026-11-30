@@ -974,6 +974,41 @@ export function apply(ctx, config) {
       }
     }
 
+    // set-preset：套一个权限预设（沙箱 + 审批一起切）。放宽到全权限要先问；其余直接切。
+    if (req.action === 'set-preset') {
+      const picked = await pickLiveSession(req.session || selfId, exec.signal)
+      if (picked.error) return { ok: false, error: picked.error }
+      const presets = ctx.get('permissionPresets')
+      if (presets === undefined || typeof presets.set !== 'function') {
+        return { ok: false, error: '本 profile 没有 permissionPresets 服务，切不了预设' }
+      }
+      let spec = null
+      try { spec = presets.resolve?.(req.name) ?? null } catch (error) { return { ok: false, error: `没有这个预设：${errorText(error)}` } }
+      const loosening = spec?.sandbox === 'danger-full-access'
+      if (loosening) {
+        const asked = await askUser({
+          agent: exec.agent,
+          signal: exec.signal,
+          title: `把会话 ${String(picked.id).slice(0, 8)} 切到「${req.name}」`,
+          detail: '这个预设把沙箱放到最大（写任何路径都不再单独要提权）；审批策略按预设走。',
+          why: req.why || '调用方要求切换权限预设',
+        })
+        if (!isApproved(asked.outcome)) {
+          audit(selfId, 'preset-denied', picked.id, { name: req.name, outcome: asked.outcome })
+          saveStore(store)
+          return { ok: false, outcome: asked.outcome, ...(asked.error === undefined ? {} : { error: asked.error }), hint: '没有批准，预设没动。' }
+        }
+      }
+      try {
+        presets.set(picked.live, req.name)
+      } catch (error) {
+        return { ok: false, error: `切换失败：${errorText(error)}` }
+      }
+      audit(selfId, 'preset-set', picked.id, { name: req.name })
+      saveStore(store)
+      return { ok: true, sessionId: picked.id, preset: req.name, hint: `已切到「${req.name}」：沙箱和审批一起变。` }
+    }
+
     // set-sandbox：放宽到 danger-full-access 要用户点头；收紧回 workspace-write 直接执行
     if (req.action === 'set-sandbox') {
       const picked = await pickLiveSession(req.session || selfId, exec.signal)
@@ -1906,6 +1941,16 @@ export function apply(ctx, config) {
             } catch { presetName = null }
             return { sandboxMode, approvalPolicy, presetName }
           })(),
+          presetOptions: (() => {
+            try {
+              const catalog = ctx.get('permissionPresets')?.catalog?.() ?? null
+              return (catalog?.options ?? []).map((option) => ({
+                name: String(option?.value ?? option?.name ?? ''),
+                label: String(option?.name ?? option?.value ?? ''),
+                description: String(option?.description ?? ''),
+              }))
+            } catch { return [] }
+          })(),
         })
       } catch (error) {
         return send(500, { ok: false, error: error instanceof Error ? error.message : String(error) })
@@ -2146,6 +2191,44 @@ export function apply(ctx, config) {
       }
     },
   }), 'session-bus: presets route')
+
+  // 面板点按钮切换权限预设（点击本身就是用户的人为动作，所以不再二次弹卡）
+  ctx.effect(() => ctx.webServer?.register?.({
+    kind: 'exact',
+    path: '/dsh-session-bus/api/set-preset',
+    handler: async (req, res) => {
+      const send = (status, body) => {
+        res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(JSON.stringify(body))
+      }
+      if (!trusted(req)) return send(403, { ok: false, error: '仅本机页面可用' })
+      const origin = String(req.headers?.origin ?? '')
+      if (origin !== '' && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) {
+        return send(403, { ok: false, error: '跨站请求被拒绝' })
+      }
+      if (req.method !== 'POST') return send(405, { ok: false, error: 'POST only' })
+      try {
+        const chunks = []
+        for await (const chunk of req) chunks.push(chunk)
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+        const sessionId = String(body.session ?? '')
+        const name = String(body.name ?? '').trim()
+        if (!sessionId || !name) return send(400, { ok: false, error: '需要 session 与 name' })
+        const live = ctx.sessions.get(sessionId)
+        if (live === undefined) return send(409, { ok: false, error: '这个会话不在线，切不了预设' })
+        const presets = ctx.get('permissionPresets')
+        if (presets === undefined || typeof presets.set !== 'function') {
+          return send(501, { ok: false, error: '本 profile 没有 permissionPresets 服务' })
+        }
+        presets.set(live, name)
+        audit('panel', 'preset-set', sessionId, { name })
+        saveStore(store)
+        return send(200, { ok: true, preset: name })
+      } catch (error) {
+        return send(500, { ok: false, error: errorText(error) })
+      }
+    },
+  }), 'session-bus: set-preset route')
 
   ctx.effect(() => ctx.webServer?.register?.({
     kind: 'exact',

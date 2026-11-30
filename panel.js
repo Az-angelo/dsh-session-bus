@@ -14,10 +14,11 @@ window.__ModuleLoader__.load({
     const APPROVALS_ROUTE = '/dsh-session-bus/api/approvals'
     const APPROVE_ROUTE = '/dsh-session-bus/api/approve'
     const REVOKE_ROUTE = '/dsh-session-bus/api/revoke-grant'
+    const SET_PRESET_ROUTE = '/dsh-session-bus/api/set-preset'
     const PANEL_PING_ROUTE = '/dsh-session-bus/api/panel-ping'
     // 改客户端代码时把这里一起改：宿主 /api/state 的 panelVersion 会回显它，
     // 用来确认「Ctrl+R 之后到底加载的是不是新面板」。
-    const PANEL_VERSION = '0.3.4'
+    const PANEL_VERSION = '0.3.5'
 
     /** 往宿主上报一条诊断（用 panel-ping 的 notice 字段，宿主侧 /api/state.panelNotices 可见）。 */
     function reportNotice(text) {
@@ -487,6 +488,24 @@ window.__ModuleLoader__.load({
       // 顶部一行：几个关键计数做成 chip + 刷新按钮（不占高度）
       const pendingTotal = sessions.filter((row) => (row.pendingApprovals ?? 0) > 0).length
       const mode = data?.mode ?? null
+      const presetOptions = Array.isArray(data?.presetOptions) ? data.presetOptions : []
+      const doSetPreset = async (name) => {
+        if (!sessionId) return
+        setSendError('')
+        try {
+          const response = await fetch(SET_PRESET_ROUTE, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ session: sessionId, name }),
+          })
+          const body = await response.json()
+          if (!body.ok) setSendError(body.error ?? t('error'))
+          setReloadToken((n) => n + 1)
+        } catch (failure) {
+          setSendError(String(failure?.message ?? failure))
+        }
+      }
       const modeLabel = mode === null
         ? ''
         : `${mode.presetName ?? '自定义'}${mode.sandboxMode ? ` · ${mode.sandboxMode === 'danger-full-access' ? '全权限' : mode.sandboxMode === 'read-only' ? '只读' : '工作区'}` : ''}${mode.approvalPolicy === 'ask' ? ' · 会问' : mode.approvalPolicy === 'never' ? ' · 不问' : ''}`
@@ -508,6 +527,21 @@ window.__ModuleLoader__.load({
           }, '刷新'),
         ),
       ))
+      // 一键切预设：不依赖那个只有三档的沙箱快关
+      if (sessionId && presetOptions.length > 0) {
+        children.push(h('div', { key: 'presets', style: styles.chips },
+          h('span', { key: 'lb', style: styles.meta }, '权限：'),
+          ...presetOptions.map((option) => h('button', {
+            key: `pp-${option.name}`,
+            type: 'button',
+            title: option.description || option.name,
+            onClick: () => { void doSetPreset(option.name) },
+            style: option.label === mode?.presetName
+              ? { ...styles.tinyButton, borderColor: 'var(--dsw-alias-brand-primary, #4c7dff)' }
+              : styles.tinyButton,
+          }, option.label || option.name)),
+        ))
+      }
 
       // 发送区（面板的核心能力：能发，而不只是看）
       children.push(h('div', { key: 'composer', style: styles.composer },
