@@ -14,7 +14,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFil
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join, resolve as resolvePath } from 'node:path'
-import { advanceTask, clampText, dailyCount, isApproved, detectSupervisionSignals, digestEvents, GRANT_LIMITS, grantRemainingMs, isGrantActive, migrateStore, normalizeCreateRequest, normalizeDispatchRequest, normalizePermissionRequest, normalizeSupervise, pendingApprovalsFromEvents, permissionGrantSummary, promptDigest, rateLimitRemaining, relayText, resolveDailyLimit, resolveSession, STORE_VERSION, supervisionSummary, TASK_TERMINAL, taskPromptText, taskReportText, taskSummary, threadId, titleFromEvents, unreadTotal, validateSend } from './lib/core.mjs'
+import { advanceTask, clampText, dailyCount, isApproved, SANDBOX_MODES, detectSupervisionSignals, digestEvents, GRANT_LIMITS, grantRemainingMs, isGrantActive, migrateStore, normalizeCreateRequest, normalizeDispatchRequest, normalizePermissionRequest, normalizeSupervise, pendingApprovalsFromEvents, permissionGrantSummary, promptDigest, rateLimitRemaining, relayText, resolveDailyLimit, resolveSession, STORE_VERSION, supervisionSummary, TASK_TERMINAL, taskPromptText, taskReportText, taskSummary, threadId, titleFromEvents, unreadTotal, validateSend } from './lib/core.mjs'
 
 export const name = 'session-bus'
 // Cordis 要求：ctx.<service> 读取前必须在 inject 里声明；可选服务用 ctx.get('name') 读。
@@ -42,6 +42,9 @@ const DEFAULTS = {
   // 这里发现 never 就立刻改回 ask（只收紧、不需要审批），让「全权限但仍会问」长期成立。
   pinAsk: true,
   pinAskIntervalMs: 4000,
+  // 新建会话的沙箱档：inherit = 跟发起会话一样（默认）；workspace-write = 强制更紧；
+  // danger-full-access = 只在发起方本来就是完全权限时才给（不做跨档提权）
+  createSandbox: 'inherit',
 }
 
 function nowMs() {
@@ -721,6 +724,28 @@ export function apply(ctx, config) {
       try { ctx.get('sessionTitle')?.rename?.(ctx.sessions.get(sessionId), req.title) } catch (error) { notes.push(`标题没设上：${errorText(error)}`) }
     }
 
+    // 新会话的沙箱档：默认跟发起会话一致（新会话本来会落到部署默认的 workspace-write）
+    try {
+      const callerMode = ctx.get('sandboxPolicy')?.resolve?.({ session: ctx.sessions.get(selfId) })?.mode ?? null
+      const wanted = cfg.createSandbox === 'workspace-write' || cfg.createSandbox === 'danger-full-access'
+        ? cfg.createSandbox
+        : callerMode
+      const child = ctx.sessions.get(sessionId)
+      if (wanted !== null && child !== undefined) {
+        const current = ctx.get('sandboxPolicy')?.resolve?.({ session: child })?.mode ?? null
+        if (current !== wanted) {
+          if (wanted === 'danger-full-access' && callerMode !== 'danger-full-access') {
+            notes.push('发起会话不是完全权限，新会话保持默认沙箱（不做跨档提权）')
+          } else {
+            writeSandboxMode(child, wanted)
+            notes.push(`新会话沙箱已设为 ${wanted}`)
+          }
+        }
+      }
+    } catch (error) {
+      notes.push(`新会话沙箱没设上：${errorText(error)}`)
+    }
+
     // 回报目标已在建之前解析完毕（reportToId）
 
     const task = {
@@ -784,6 +809,29 @@ export function apply(ctx, config) {
   }
 
   // ---- 权限申请（S1-附加）----------------------------------------------
+  // 沙箱模式：宿主服务没有 setter，但官方写的唯一写路径是给会话追加 `sandbox/mode` 事件
+  // （dsh-sandbox-policy 的 setSandboxMode 就这一句；有效值 = 会话投影 ?? 部署默认值）。
+
+  /** 按 id 或唯一片段找到「在线」会话（policy / set-sandbox / enforce-ask 共用）。 */
+  async function pickLiveSession(query, signal) {
+    const direct = ctx.sessions.get(query)
+    if (direct !== undefined) return { id: query, live: direct }
+    const rows = await allRows(signal)
+    const resolved = resolveTargetRow(query, rows)
+    if (resolved.error) return { error: resolved.error }
+    const live = ctx.sessions.get(resolved.row.id)
+    if (live === undefined) {
+      return { error: `会话「${resolved.row.title || resolved.row.id}」不在线：权限类改动只能对在线会话生效` }
+    }
+    return { id: resolved.row.id, live }
+  }
+
+  /** 写一条 sandbox/mode 事件（官方写路径）。 */
+  function writeSandboxMode(session, mode) {
+    if (!SANDBOX_MODES.includes(mode)) throw new Error(`非法沙箱模式：${mode}`)
+    if (typeof session?.append !== 'function') throw new Error('这个会话对象没有 append，没法写 sandbox/mode')
+    session.append('sandbox/mode', { mode })
+  }
   // 三档：L1 目录授权（最小权限、带 TTL）/ L2 审批开启 / L3 对话式确认。
   // 铁律：必须带 why，且**每一档都真的走宿主 approval.request**——插件绝不代批。
   // 宿主没有「把沙箱改成 danger-full-access」的写入口，所以这里不提供、也不假装提供这一档。
@@ -892,9 +940,10 @@ export function apply(ctx, config) {
 
     // policy：读「沙箱模式 + 审批策略」，用来确认「完全权限 + 仍会问」这套组合到底生没生效
     if (req.action === 'policy') {
-      const targetId = req.session || selfId
-      const live = ctx.sessions.get(targetId)
-      if (live === undefined) return { ok: false, error: `会话 ${targetId} 不在线：离线会话读不到实时策略` }
+      const picked = await pickLiveSession(req.session || selfId, exec.signal)
+      if (picked.error) return { ok: false, error: picked.error }
+      const targetId = picked.id
+      const live = picked.live
       let sandboxMode = 'unknown'
       try {
         sandboxMode = ctx.get('sandboxPolicy')?.resolve?.({ session: live })?.mode ?? 'unknown'
@@ -925,15 +974,62 @@ export function apply(ctx, config) {
       }
     }
 
+    // set-sandbox：放宽到 danger-full-access 要用户点头；收紧回 workspace-write 直接执行
+    if (req.action === 'set-sandbox') {
+      const picked = await pickLiveSession(req.session || selfId, exec.signal)
+      if (picked.error) return { ok: false, error: picked.error }
+      const targetId = picked.id
+      const live = picked.live
+      if (req.mode === 'danger-full-access') {
+        const asked = await askUser({
+          agent: exec.agent,
+          signal: exec.signal,
+          title: `把会话 ${String(targetId).slice(0, 8)} 的沙箱放宽到完全权限`,
+          detail: '放宽后这个会话写任何路径都不再单独要提权；审批策略仍然生效。',
+          why: req.why || '调用方要求放宽沙箱',
+        })
+        if (!isApproved(asked.outcome)) {
+          audit(selfId, 'sandbox-denied', targetId, { mode: req.mode, outcome: asked.outcome })
+          saveStore(store)
+          return {
+            ok: false,
+            outcome: asked.outcome,
+            ...(asked.error === undefined ? {} : { error: asked.error }),
+            hint: '没有批准，沙箱没动。',
+          }
+        }
+      }
+      try {
+        writeSandboxMode(live, req.mode)
+      } catch (error) {
+        return { ok: false, error: `写 sandbox/mode 事件失败：${errorText(error)}` }
+      }
+      audit(selfId, 'sandbox-mode', targetId, { mode: req.mode })
+      saveStore(store)
+      return {
+        ok: true,
+        sessionId: targetId,
+        sandboxMode: req.mode,
+        hint: req.mode === 'danger-full-access'
+          ? '已放宽：这个会话写任何路径都不再要提权（审批策略照旧）。'
+          : '已收紧回工作区模式：写工作区外会重新要提权。',
+      }
+    }
+
     // enforce-ask：把审批策略设回 ask（纯收紧，不需要审批，policy=never 时也能用）
     if (req.action === 'enforce-ask') {
       const approval = ctx.get('approval')
       if (approval === undefined || typeof approval.setPolicy !== 'function') {
         return { ok: false, error: '本 profile 没有 approval 服务，改不了审批策略' }
       }
-      const ids = req.scope === 'all'
-        ? ctx.sessions.list().map((session) => session.id)
-        : [req.session || selfId]
+      let ids
+      if (req.scope === 'all') {
+        ids = ctx.sessions.list().map((session) => session.id)
+      } else {
+        const picked = await pickLiveSession(req.session || selfId, exec.signal)
+        if (picked.error) return { ok: false, error: picked.error }
+        ids = [picked.id]
+      }
       const changed = []
       for (const id of ids) {
         const live = ctx.sessions.get(id)
@@ -1716,8 +1812,9 @@ export function apply(ctx, config) {
     name: 'sessions_permission',
     description: '向用户申请权限或确认，并能查看/收紧审批策略：list 看现有授权；policy 读「沙箱模式 + 审批策略」；enforce-ask 把审批设回 ask（纯收紧、不弹卡，完全权限下也能用）；grant-dir 给某个在线会话多加一个可写目录（带有效期）；grant-ask 让某个会话的危险动作先问人；confirm 在花钱/对外发送前要一次确认。申请类动作都必须带 why，并且**真的弹给用户**批准或拒绝——插件从不代批。宿主没有「把沙箱改成完全权限」的写入口，所以这里也没有那一档。',
     parameters: {
-      action: { type: 'string', required: true, description: 'list | policy | grant-dir | grant-ask | enforce-ask | revoke | confirm' },
+      action: { type: 'string', required: true, description: 'list | policy | set-sandbox | grant-dir | grant-ask | enforce-ask | revoke | confirm' },
       session: { type: 'string', description: '目标会话 id 或唯一片段（省略=本会话）' },
+      mode: { type: 'string', description: 'set-sandbox：workspace-write | danger-full-access（放宽要你批准，收紧直接生效）' },
       scope: { type: 'string', description: 'enforce-ask：self（默认）或 all（所有在线会话）' },
       dir: { type: 'string', description: 'grant-dir：绝对目录路径（必须已存在）' },
       ttlMinutes: { type: 'integer', description: `grant-dir：有效期分钟数，默认 ${GRANT_LIMITS.defaultTtlMinutes}，上限 ${GRANT_LIMITS.maxTtlMinutes}` },
