@@ -227,7 +227,7 @@ plugin_manager install_bundle C:\path\to\dsh-session-bus
 - 本机实测：**F5 / `window.location.reload()` 在这个应用里不可靠**，改完 UI 请重装插件（宿主会推送新模块），不要在插件里调用 `location.reload()`。
 - 面板里只有「刷新」（重拉数据）按钮，没有整页重载。
 - 消息全量存在一个 JSON 里（`~/.dsh/session-bus/bus.json`），会话特别多时需要归档。
-- 建会话只提供「创建」：**取消任务、收拢产物、跨会话直接批审批**还没做（0.3.0 的 S2 与审批看板）。
+- 建会话只提供「创建 + 首投」：**空会话会被 DSH 回收**，所以不支持"建完不发消息"。
 
 ## 数据位置
 
@@ -243,12 +243,12 @@ plugin_manager install_bundle C:\path\to\dsh-session-bus
 ## 开发
 
 ```bash
-node test/core.test.mjs   # 74 个用例（纯逻辑 + 打包一致性 + 语法校验，不依赖宿主）
+node test/core.test.mjs   # 78 个用例（纯逻辑 + 打包一致性 + 语法校验，不依赖宿主）
 ```
 
 ## 变更记录
 
-- **0.3.0** — 跨会话审批看板（宿主侧：`/api/approvals`、`/api/approve`、`/api/revoke-grant`；面板：待批区 + 授权倒计时 + 撤销）。**面板改动要重启应用才生效**；浏览器认领的审批目前只能跳过去处理（原因见 `SESSION-BUS-UPGRADE.md` §8.15）
+- **0.3.0** — 派活全链路 + 权限全套 + 审批看板 + 可热更新。新增工具 `sessions_create` / `sessions_dispatch` / `sessions_tasks`（list/get/cancel/retry）/ `sessions_permission`（list/policy/set-sandbox/set-preset/grant-dir/grant-ask/enforce-ask/revoke/confirm）；派活状态机 + 去重 + 真取消 + 失败重发一次 + 预算(maxMs/maxCalls) + 产物汇总；权限侧新增沙箱写入（官方 `sandbox/mode` 事件）、会话级审批开关、目录授权 TTL、`pin-ask` 兜底（切完全权限后 4 秒把审批拉回 ask）；宿主新增 `/api/approvals`、`/api/approve`、`/api/revoke-grant`、`/api/presets`、`/api/set-preset`、`/api/panel-ping`、`/api/reload-panel`；面板重做（可折叠分区 / 模式 chip / 一键切预设 / 授权倒计时 / 待批区）；库结构 v3 + 自动迁移；**改面板不用重启应用**（`POST /api/reload-panel` 热换模块）
 - **0.2.9** — `sessions_dispatch`（派给已有会话）+ 台账升级：真取消、失败重发一次、同目标同 prompt 去重、`budget.maxCalls` 计数、结束汇总产物
 - **0.2.8** — `sessions_permission` 三档（目录授权带 TTL / 会话级审批开启 / 对话式确认），全程走宿主审批、不代批；授权台账 + 到期自动撤销
 - **0.2.7** — `sessions_create`（原生建会话 + 首投 + 自动回报，默认关、每日上限）、`sessions_tasks` 台账、状态机（含卡审批/超时/失败回收）、`/api/settings` 运行时开关、库结构 v2 + 迁移
