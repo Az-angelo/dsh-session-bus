@@ -45,6 +45,8 @@ const DEFAULTS = {
   // 新建会话的沙箱档：inherit = 跟发起会话一样（默认）；workspace-write = 强制更紧；
   // danger-full-access = 只在发起方本来就是完全权限时才给（不做跨档提权）
   createSandbox: 'inherit',
+  // 新会话自动套的权限预设（客户端下拉写死三档、不读预设表，所以在这里兜）
+  createPreset: 'full-access-ask',
 }
 
 function nowMs() {
@@ -480,6 +482,9 @@ export function apply(ctx, config) {
   // 目标会话重新出现时补投排队消息
   ctx.effect(() => ctx.on('agent/created', ({ agent }) => {
     try { flushQueued(agent.id) } catch (error) { ctx.logger?.warn?.(`session-bus: 补投异常 ${String(error)}`) }
+    // 新会话自动套权限预设：客户端那个下拉写死三档、不读我们的配置，
+    // 所以只能在这边兜——只对「刚创建」的会话动手，防止把历史会话也改掉。
+    try { applyPresetToFreshSession(agent) } catch (error) { ctx.logger?.warn?.(`session-bus: 新会话套预设失败 ${String(error)}`) }
   }), 'session-bus: flush queued on agent created')
 
   /**
@@ -594,6 +599,29 @@ export function apply(ctx, config) {
       kind: 'task-report',
     })
     audit(task.targetSessionId, 'task-report', toId, { taskId: task.id, status: task.status, messageId: message.id })
+  }
+
+  /** 新会话自动套权限预设（只对刚创建几十秒内的会话；历史会话重新打开不动）。 */
+  function applyPresetToFreshSession(agent) {
+    const wanted = cfg.createPreset
+    if (typeof wanted !== 'string' || wanted === '' || wanted === 'none') return
+    const session = agent?.session
+    if (session === undefined) return
+    const createdAt = Number(session.header?.createdAt ?? 0)
+    if (!Number.isFinite(createdAt) || createdAt === 0) return
+    if (nowMs() - createdAt > 60_000) return
+    const presets = ctx.get('permissionPresets')
+    if (presets === undefined) return
+    let currentKey = null
+    try { currentKey = presets.current?.(session) ?? null } catch { currentKey = null }
+    if (currentKey === wanted) return
+    try {
+      presets.set(session, wanted)
+      audit('system', 'preset-auto', session.id, { name: wanted, from: currentKey })
+      saveStore(store)
+    } catch (error) {
+      ctx.logger?.warn?.(`session-bus: 新会话套预设 ${wanted} 失败：${errorText(error)}`)
+    }
   }
 
   /** 15 秒一拍：推进所有未结束任务的状态，并把变化回报给发起会话。 */
