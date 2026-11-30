@@ -2095,6 +2095,39 @@ export function apply(ctx, config) {
     },
   }), 'session-bus: reload-panel route')
 
+  // 只读：当前可选的权限预设 + 本会话命中的是哪一个（用来验证「全权限·照常询问」有没有进选项）
+  ctx.effect(() => ctx.webServer?.register?.({
+    kind: 'exact',
+    path: '/dsh-session-bus/api/presets',
+    handler: async (req, res) => {
+      const send = (status, body) => {
+        res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(JSON.stringify(body))
+      }
+      if (!trusted(req)) return send(403, { ok: false, error: '仅本机页面可读' })
+      if (req.method !== 'GET') return send(405, { ok: false, error: 'GET only' })
+      const presets = ctx.get('permissionPresets')
+      if (presets === undefined) return send(501, { ok: false, error: '本 profile 没有 permissionPresets 服务' })
+      try {
+        const catalog = presets.catalog?.() ?? null
+        const selfId = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('session') ?? undefined
+        const live = selfId === undefined ? undefined : ctx.sessions.get(selfId)
+        return send(200, {
+          ok: true,
+          defaultPreset: catalog?.defaultPreset ?? null,
+          options: (catalog?.options ?? []).map((option) => ({
+            name: option?.name ?? option?.id ?? '',
+            label: option?.label ?? '',
+            description: option?.description ?? '',
+          })),
+          current: live === undefined ? null : presets.current?.(live) ?? null,
+        })
+      } catch (error) {
+        return send(500, { ok: false, error: errorText(error) })
+      }
+    },
+  }), 'session-bus: presets route')
+
   ctx.effect(() => ctx.webServer?.register?.({
     kind: 'exact',
     path: '/dsh-session-bus/api/approve',
