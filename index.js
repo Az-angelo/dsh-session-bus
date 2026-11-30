@@ -38,6 +38,10 @@ const DEFAULTS = {
   approvalBridge: true,
   approvalBridgeMaxWaitMs: 10 * 60 * 1000,
   panelHeartbeatMs: 15 * 1000,
+  // 把审批策略钉在 ask：界面切「完全权限」预设时会顺手把审批写成 never，
+  // 这里发现 never 就立刻改回 ask（只收紧、不需要审批），让「全权限但仍会问」长期成立。
+  pinAsk: true,
+  pinAskIntervalMs: 4000,
 }
 
 function nowMs() {
@@ -886,6 +890,77 @@ export function apply(ctx, config) {
       }
     }
 
+    // policy：读「沙箱模式 + 审批策略」，用来确认「完全权限 + 仍会问」这套组合到底生没生效
+    if (req.action === 'policy') {
+      const targetId = req.session || selfId
+      const live = ctx.sessions.get(targetId)
+      if (live === undefined) return { ok: false, error: `会话 ${targetId} 不在线：离线会话读不到实时策略` }
+      let sandboxMode = 'unknown'
+      try {
+        sandboxMode = ctx.get('sandboxPolicy')?.resolve?.({ session: live })?.mode ?? 'unknown'
+      } catch (error) {
+        sandboxMode = `unavailable:${errorText(error)}`
+      }
+      const approval = ctx.get('approval')
+      let override = null
+      try { override = approval?.overrideOf?.(live) ?? null } catch { override = null }
+      const fallback = (() => { try { return approval?.config?.policy ?? 'ask' } catch { return 'ask' } })()
+      const effective = override ?? fallback
+      return {
+        ok: true,
+        sessionId: targetId,
+        sandboxMode,
+        approvalOverride: override,
+        approvalDefault: fallback,
+        approvalEffective: effective,
+        asking: effective === 'ask',
+        pinAsk: pinAskNow(),
+        hint: effective === 'ask' && sandboxMode === 'danger-full-access'
+          ? '这就是「完全权限但危险动作仍会问你」的组合。'
+          : effective !== 'ask'
+            ? (pinAskNow()
+                ? '审批是 never，但「钉 ask」开着——几秒内会被自动改回 ask。'
+                : '当前审批策略是 never：需要确认的动作会直接按拒绝处理（不会弹卡片）。')
+            : '审批是 ask；沙箱不是最大档时，写工作区外还会单独要提权。',
+      }
+    }
+
+    // enforce-ask：把审批策略设回 ask（纯收紧，不需要审批，policy=never 时也能用）
+    if (req.action === 'enforce-ask') {
+      const approval = ctx.get('approval')
+      if (approval === undefined || typeof approval.setPolicy !== 'function') {
+        return { ok: false, error: '本 profile 没有 approval 服务，改不了审批策略' }
+      }
+      const ids = req.scope === 'all'
+        ? ctx.sessions.list().map((session) => session.id)
+        : [req.session || selfId]
+      const changed = []
+      for (const id of ids) {
+        const live = ctx.sessions.get(id)
+        const agent = ctx.agents.get(id)
+        if (live === undefined || agent === undefined) continue
+        let before = null
+        try { before = approval.overrideOf?.(live) ?? null } catch { before = null }
+        if (before === 'ask') continue
+        try {
+          approval.setPolicy(agent, 'ask')
+          changed.push({ sessionId: id, before })
+          audit(selfId, 'permission-enforce-ask', id, { before })
+        } catch (error) {
+          changed.push({ sessionId: id, before, error: errorText(error) })
+        }
+      }
+      saveStore(store)
+      return {
+        ok: true,
+        scope: req.scope ?? 'self',
+        changed,
+        hint: changed.length === 0
+          ? '这些会话本来就是 ask，没动。'
+          : '已把审批设回 ask：危险动作会重新弹卡片（完全权限下也照样问）。',
+      }
+    }
+
     if (req.action === 'confirm') {
       const asked = await askUser({
         agent: exec.agent,
@@ -1275,9 +1350,48 @@ export function apply(ctx, config) {
     return target.on('approval/request', onApprovalRequest)
   }, 'session-bus: approval bridge')
 
+  // ---- 审批策略钉在 ask -------------------------------------------------
+  // 界面切「完全权限」预设会顺手把审批策略写成 never（两个轴被绑在一起）。这里发现 never
+  // 就立刻改回 ask：纯收紧动作、不需要审批，从而让「沙箱最大 + 危险动作仍会问」长期成立。
+
+  function pinAskNow() {
+    const override = store.settings?.pinAsk
+    return typeof override === 'boolean' ? override : cfg.pinAsk === true
+  }
+
+  /** 把任何被切成 never 的在线会话拉回 ask。 */
+  function pinAskTick() {
+    if (!pinAskNow()) return
+    const approval = ctx.get('approval')
+    if (approval === undefined || typeof approval.setPolicy !== 'function') return
+    let changed = false
+    for (const agent of ctx.agents.list()) {
+      const session = agent?.session
+      if (session === undefined) continue
+      let current = null
+      try { current = approval.overrideOf?.(session) ?? null } catch { current = null }
+      if (current !== 'never') continue
+      try {
+        approval.setPolicy(agent, 'ask')
+        audit('system', 'pin-ask', session.id, { from: 'never' })
+        changed = true
+      } catch (error) {
+        ctx.logger?.warn?.(`session-bus: 把审批钉回 ask 失败 ${session.id}: ${errorText(error)}`)
+      }
+    }
+    if (changed) saveStore(store)
+  }
+
+  ctx.effect(() => {
+    const timer = setInterval(() => {
+      try { pinAskTick() } catch (error) { ctx.logger?.warn?.(`session-bus: pin-ask 轮询异常 ${String(error)}`) }
+    }, Math.max(1000, Number(cfg.pinAskIntervalMs) || 4000))
+    if (typeof timer.unref === 'function') timer.unref()
+    return () => clearInterval(timer)
+  }, 'session-bus: pin approval policy to ask')
+
   /** 15 秒一拍：超时没等到人的挂起审批放回去（fail closed），不无限挂着。 */
-  function approvalTick() {
-    const now = nowMs()
+  function approvalTick() {    const now = nowMs()
     let changed = false
     for (const entry of [...bridgePending.values()]) {
       if (now - entry.createdAt < cfg.approvalBridgeMaxWaitMs) continue
@@ -1600,10 +1714,11 @@ export function apply(ctx, config) {
 
   ctx.tools.register(makeTool({
     name: 'sessions_permission',
-    description: '向用户申请权限或确认（三档，从最小到最大）：grant-dir 给某个在线会话多加一个可写目录（带有效期、可提前撤销）；grant-ask 让某个会话的危险动作先问人；confirm 在花钱/对外发送这类非权限动作前要一次确认。每次都必须带 why，并且**真的弹给用户**批准或拒绝——插件从不代批。宿主没有「把沙箱改成完全权限」的写入口，所以这里也没有那一档。',
+    description: '向用户申请权限或确认，并能查看/收紧审批策略：list 看现有授权；policy 读「沙箱模式 + 审批策略」；enforce-ask 把审批设回 ask（纯收紧、不弹卡，完全权限下也能用）；grant-dir 给某个在线会话多加一个可写目录（带有效期）；grant-ask 让某个会话的危险动作先问人；confirm 在花钱/对外发送前要一次确认。申请类动作都必须带 why，并且**真的弹给用户**批准或拒绝——插件从不代批。宿主没有「把沙箱改成完全权限」的写入口，所以这里也没有那一档。',
     parameters: {
-      action: { type: 'string', required: true, description: 'list（看现有授权）| grant-dir | grant-ask | revoke | confirm' },
-      session: { type: 'string', description: '目标会话 id 或唯一片段（grant-dir / grant-ask 必填）' },
+      action: { type: 'string', required: true, description: 'list | policy | grant-dir | grant-ask | enforce-ask | revoke | confirm' },
+      session: { type: 'string', description: '目标会话 id 或唯一片段（省略=本会话）' },
+      scope: { type: 'string', description: 'enforce-ask：self（默认）或 all（所有在线会话）' },
       dir: { type: 'string', description: 'grant-dir：绝对目录路径（必须已存在）' },
       ttlMinutes: { type: 'integer', description: `grant-dir：有效期分钟数，默认 ${GRANT_LIMITS.defaultTtlMinutes}，上限 ${GRANT_LIMITS.maxTtlMinutes}` },
       why: { type: 'string', description: '必填：为什么要这个权限 / 要做什么，会原样展示给用户' },
@@ -1747,8 +1862,23 @@ export function apply(ctx, config) {
         const chunks = []
         for await (const chunk of req) chunks.push(chunk)
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
-        if (!('createEnabled' in body) && !('createDailyLimit' in body)) {
-          return send(400, { ok: false, error: '需要 createEnabled: true|false|null 或 createDailyLimit: 数字|null（null = 回落到配置值）' })
+        if (!('createEnabled' in body) && !('createDailyLimit' in body) && !('pinAsk' in body) && !('approvalBridge' in body)) {
+          return send(400, { ok: false, error: '需要 createEnabled / createDailyLimit / pinAsk / approvalBridge 之一（null = 回落到配置值）' })
+        }
+        if ('pinAsk' in body) {
+          store.settings = store.settings ?? {}
+          if (body.pinAsk === null) delete store.settings.pinAsk
+          else store.settings.pinAsk = body.pinAsk === true
+          audit('panel', 'settings', 'pinAsk', { value: body.pinAsk === null ? 'config' : store.settings.pinAsk })
+          if (body.pinAsk === true) {
+            try { pinAskTick() } catch (error) { ctx.logger?.warn?.(`session-bus: 立即钉 ask 失败 ${errorText(error)}`) }
+          }
+        }
+        if ('approvalBridge' in body) {
+          store.settings = store.settings ?? {}
+          if (body.approvalBridge === null) delete store.settings.approvalBridge
+          else store.settings.approvalBridge = body.approvalBridge === true
+          audit('panel', 'settings', 'approvalBridge', { value: body.approvalBridge === null ? 'config' : store.settings.approvalBridge })
         }
         if ('createEnabled' in body) {
           const value = body.createEnabled === null ? null : body.createEnabled === true

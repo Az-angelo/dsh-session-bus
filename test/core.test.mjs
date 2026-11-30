@@ -737,6 +737,29 @@ test('isAbsoluteDir：认盘符 / UNC / POSIX，拒相对路径与空值', () =>
   assert.equal(isAbsoluteDir(''), false)
 })
 
+test('normalizePermissionRequest：policy / enforce-ask 不需要 why（只读与收紧）', () => {
+  assert.deepEqual(normalizePermissionRequest({ action: 'policy' }).value, { action: 'policy', session: '' })
+  assert.equal(normalizePermissionRequest({ action: 'enforce-ask' }).value.scope, 'self')
+  assert.equal(normalizePermissionRequest({ action: 'enforce-ask', scope: 'all' }).value.scope, 'all')
+  assert.equal(normalizePermissionRequest({ action: 'enforce-ask', scope: '乱写' }).value.scope, 'self')
+})
+
+test('index.js：pin-ask 只把 never 拉回 ask，默认开启且间隔可配', () => {
+  const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  assert.match(source, /pinAsk: true/)            // 默认就开着（用户要求"一直保持 ask"）
+  assert.match(source, /function pinAskTick\(/)
+  assert.match(source, /current !== 'never'/)     // 只动 never，别的策略不碰
+  assert.match(source, /approval\.setPolicy\(agent, 'ask'\)/)
+  assert.match(source, /pinAskIntervalMs: 4000/)
+})
+
+test('index.js：enforce-ask 只把策略往 ask 收，不会设成 never', () => {
+  const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  assert.match(source, /action === 'enforce-ask'/)
+  assert.match(source, /approval\.setPolicy\(agent, 'ask'\)/)
+  assert.ok(!/setPolicy\(agent, 'never'\)/.test(source), '不许把审批策略设成 never')
+})
+
 test('isApproved：只有 allowed-once 算批准（rejected/cancelled/unavailable 一律不算）', () => {
   assert.equal(isApproved('allowed-once'), true)
   for (const outcome of ['rejected', 'cancelled', 'unavailable', undefined, 'allowed-always']) {

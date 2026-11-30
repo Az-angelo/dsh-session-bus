@@ -133,6 +133,8 @@ plugin_manager install_bundle C:\path\to\dsh-session-bus
 | action | 作用 | 关键参数 |
 |---|---|---|
 | `list` | 看当前有效的授权（带剩余分钟） | — |
+| `policy` | 读某个会话的**沙箱模式 + 审批策略**（含「钉 ask」开关状态） | — |
+| `enforce-ask` | 把审批策略**设回 ask**（纯收紧、不弹卡，`never` 状态也能用） | `scope: self\|all` |
 | `grant-dir` | 给某个**在线**会话多加一个可写目录（L1，最小权限） | `session`、`dir`（绝对路径）、`ttlMinutes`（默认 30，上限 120） |
 | `grant-ask` | 让某个会话的危险动作先问人（L2，会话级策略，不动 profile 全局） | `session` |
 | `revoke` | 撤销某条授权（收紧，不需要审批） | `id` |
@@ -149,6 +151,19 @@ plugin_manager install_bundle C:\path\to\dsh-session-bus
 - 目录授权只对 **harness 文件工具**生效，进程权限不变；目录必须已存在、不能是软链。
 - 目录授权到期**自动撤销**；插件重载会让它在台账里变成 `stale`（授权效果归调用方，重载即回收），需要重新申请。
 - 每次申请都必须带 `why`，它会原样出现在用户的审批卡片上。
+
+### 完全权限 + 仍会问你（推荐组合）
+
+界面的「完全权限」预设会把**两个轴一起改**：沙箱 → `danger-full-access`、审批 → `never`。
+本插件有一条 **`pinAsk`**（默认开）：每隔 4 秒检查一次在线会话，谁被切成 `never` 就立刻改回 `ask`。
+于是长期状态是 **沙箱最大 + 危险动作照样弹卡**，平时干活不再被提权打断。
+
+```json
+{ "action": "policy" }          // 看当前状态：sandboxMode / approvalEffective / pinAsk
+{ "action": "enforce-ask" }     // 立刻把本会话（或 scope:"all"）拉回 ask
+```
+
+关掉这条兜底：`POST /dsh-session-bus/api/settings {"pinAsk": false}`（之后切「完全权限」就真的不再问）。
 
 ## 打开「自建会话」（默认关）
 
