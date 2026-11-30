@@ -17,7 +17,7 @@ window.__ModuleLoader__.load({
     const PANEL_PING_ROUTE = '/dsh-session-bus/api/panel-ping'
     // 改客户端代码时把这里一起改：宿主 /api/state 的 panelVersion 会回显它，
     // 用来确认「Ctrl+R 之后到底加载的是不是新面板」。
-    const PANEL_VERSION = '0.3.2'
+    const PANEL_VERSION = '0.3.3'
 
     /** 往宿主上报一条诊断（用 panel-ping 的 notice 字段，宿主侧 /api/state.panelNotices 可见）。 */
     function reportNotice(text) {
@@ -131,6 +131,44 @@ window.__ModuleLoader__.load({
         textTransform: 'uppercase',
         color: 'var(--dsw-alias-label-secondary, #a0a0a0)',
         margin: '4px 0 2px',
+      },
+      // —— 可折叠分区（长面板的核心：默认只展开真正需要的两块）——
+      section: {
+        border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.18))',
+        borderRadius: '10px',
+        background: 'var(--dsw-alias-bg-layer-1, rgba(128,128,128,.04))',
+        overflow: 'hidden',
+      },
+      sectionHead: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px',
+        padding: '7px 10px',
+        cursor: 'pointer',
+        userSelect: 'none',
+        borderBottom: '1px solid transparent',
+      },
+      sectionHeadOpen: {
+        borderBottomColor: 'var(--dsw-alias-border-l1, rgba(128,128,128,.18))',
+      },
+      sectionTitleText: { flex: '1 1 auto', fontSize: '12px', fontWeight: 600 },
+      sectionCount: {
+        fontSize: '10px',
+        padding: '1px 6px',
+        borderRadius: '999px',
+        background: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.16))',
+        color: 'var(--dsw-alias-label-secondary, #a0a0a0)',
+      },
+      chevron: { fontSize: '10px', color: 'var(--dsw-alias-label-secondary, #a0a0a0)' },
+      sectionBody: { padding: '8px 10px', display: 'flex', flexDirection: 'column', gap: '8px' },
+      scrollBox: { maxHeight: '36vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '2px' },
+      chips: { display: 'flex', flexWrap: 'wrap', gap: '6px' },
+      chip: {
+        fontSize: '10px',
+        padding: '2px 8px',
+        borderRadius: '999px',
+        background: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.16))',
+        color: 'var(--dsw-alias-label-secondary, #a0a0a0)',
       },
       row: {
         display: 'flex',
@@ -446,10 +484,14 @@ window.__ModuleLoader__.load({
       if (loading) children.push(h('div', { key: 'loading', style: styles.meta }, t('loading')))
       if (error) children.push(h('div', { key: 'err', style: styles.error }, `${t('error')}: ${error}`))
 
-      // 汇总行 + 两个按钮：重新加载界面（等价 F5，本机 F5 常常打不到页面）、立即拉取最新状态
+      // 顶部一行：几个关键计数做成 chip + 刷新按钮（不占高度）
+      const pendingTotal = sessions.filter((row) => (row.pendingApprovals ?? 0) > 0).length
       children.push(h('div', { key: 'summary', style: styles.summaryRow },
-        h('span', { style: styles.meta },
-          `${t('unreadTotal')} ${data?.totalUnread ?? 0} · ${t('sessions')} ${sessions.length} · ${t('messages')} ${messages.length}`),
+        h('span', { style: styles.chips },
+          h('span', { style: styles.chip }, `${t('unreadTotal')} ${data?.totalUnread ?? 0}`),
+          h('span', { style: styles.chip }, `${t('sessions')} ${sessions.length}`),
+          pendingTotal > 0 ? h('span', { style: { ...styles.chip, ...styles.warn } }, `⚠ ${pendingTotal}`) : null,
+        ),
         // 只保留「刷新数据」：这个只是重新拉一次 /api/state，安全。
         // 绝对不要放 window.location.reload() —— 实测点了会让整个应用崩掉（21:00 那次），
         // 这也解释了为什么用户按 F5 感觉「没用」：F5 走的是同一条崩溃路径。
@@ -461,13 +503,6 @@ window.__ModuleLoader__.load({
           }, '刷新'),
         ),
       ))
-      children.push(h('input', {
-        key: 'search',
-        style: styles.search,
-        value: search,
-        placeholder: t('search'),
-        onChange: (event) => setSearch(event.target.value),
-      }))
 
       // 发送区（面板的核心能力：能发，而不只是看）
       children.push(h('div', { key: 'composer', style: styles.composer },
@@ -497,63 +532,53 @@ window.__ModuleLoader__.load({
       // 待批：① 宿主挂起、面板可直接拍的 → 允许/拒绝；② 别的会话里在等、我们没句柄的 → 去那个会话
       const bridged = approvals.pending ?? []
       const waiting = sessions.filter((row) => (row.pendingApprovals ?? 0) > 0 && !bridged.some((item) => item.sessionId === row.id))
-      children.push(h('div', { key: 'at2', style: styles.sectionTitle }, `${t('approvals')} · ${bridged.length + waiting.length}`))
-      if (bridged.length === 0 && waiting.length === 0) {
-        children.push(h('div', { key: 'aempty', style: styles.meta }, t('noApprovals')))
-      }
-      for (const item of bridged) {
-        children.push(h('div', { key: `ap-${item.id}`, style: styles.msg },
-          h('div', { style: styles.meta }, `${item.sessionTitle || String(item.sessionId).slice(0, 8)} · ${item.toolName} · ${item.waitingMinutes}m`),
-          h('div', { style: styles.msgText }, item.reason || item.en || ''),
-          h('div', { style: styles.sendRow },
-            h('button', { type: 'button', style: styles.tinyButton, onClick: () => { void doApprove(item.id, 'allow') } }, t('allow')),
-            h('button', { type: 'button', style: styles.tinyButton, onClick: () => { void doApprove(item.id, 'deny') } }, t('deny')),
-          ),
-        ))
-      }
-      for (const row of waiting) {
-        children.push(h('div', { key: `aw-${row.id}`, style: styles.msg },
-          h('div', { style: styles.meta }, `${row.title} · ${t('pendingApproval')} ${row.pendingApprovals}`),
-          h('div', { style: styles.sendRow },
-            h('button', { type: 'button', style: styles.tinyButton, onClick: () => jumpTo(row.id) }, t('jump')),
-          ),
-        ))
+      const pendingCount = bridged.length + waiting.length
+      if (pendingCount > 0) {
+        const pendingRows = []
+        for (const item of bridged) {
+          pendingRows.push(h('div', { key: `ap-${item.id}`, style: styles.msg },
+            h('div', { style: styles.meta }, `${item.sessionTitle || String(item.sessionId).slice(0, 8)} · ${item.toolName} · ${item.waitingMinutes}m`),
+            h('div', { style: styles.msgText }, item.reason || item.en || ''),
+            h('div', { style: styles.sendRow },
+              h('button', { type: 'button', style: styles.tinyButton, onClick: () => { void doApprove(item.id, 'allow') } }, t('allow')),
+              h('button', { type: 'button', style: styles.tinyButton, onClick: () => { void doApprove(item.id, 'deny') } }, t('deny')),
+            ),
+          ))
+        }
+        for (const row of waiting) {
+          pendingRows.push(h('div', { key: `aw-${row.id}`, style: styles.msg },
+            h('div', { style: styles.meta }, `${row.title} · ${t('pendingApproval')} ${row.pendingApprovals}`),
+            h('div', { style: styles.sendRow },
+              h('button', { type: 'button', style: styles.tinyButton, onClick: () => jumpTo(row.id) }, t('jump')),
+            ),
+          ))
+        }
+        children.push(h(Section, { key: 'sec-approvals', id: 'approvals', title: t('approvals'), count: pendingCount }, pendingRows))
       }
 
       // 授权台账：目录授权带倒计时，可直接撤销
       const grants = data?.grants ?? []
-      children.push(h('div', { key: 'gt', style: styles.sectionTitle }, `${t('grants')} · ${grants.length}`))
-      if (grants.length === 0) children.push(h('div', { key: 'gempty', style: styles.meta }, t('noGrants')))
-      for (const grant of grants) {
-        const remain = grant.remainingMinutes === null || grant.remainingMinutes === undefined
-          ? '—'
-          : `${grant.remainingMinutes}m`
-        children.push(h('div', { key: `g-${grant.id}`, style: styles.msg },
-          h('div', { style: styles.meta },
-            `${String(grant.sessionId).slice(0, 8)} · ${grant.kind} · ${remain}${grant.dir ? ` · ${grant.dir}` : ''}`),
-          h('div', { style: styles.sendRow },
-            h('button', { type: 'button', style: styles.tinyButton, onClick: () => { void doRevoke(grant.id) } }, t('revokeGrant')),
-          ),
-        ))
+      if (grants.length > 0) {
+        const grantRows = grants.map((grant) => {
+          const remain = grant.remainingMinutes === null || grant.remainingMinutes === undefined ? '—' : `${grant.remainingMinutes}m`
+          return h('div', { key: `g-${grant.id}`, style: styles.msg },
+            h('div', { style: styles.meta },
+              `${String(grant.sessionId).slice(0, 8)} · ${grant.kind} · ${remain}${grant.dir ? ` · ${grant.dir}` : ''}`),
+            h('div', { style: styles.sendRow },
+              h('button', { type: 'button', style: styles.tinyButton, onClick: () => { void doRevoke(grant.id) } }, t('revokeGrant')),
+            ),
+          )
+        })
+        children.push(h(Section, { key: 'sec-grants', id: 'grants', title: t('grants'), count: grants.length }, grantRows))
       }
 
-      children.push(h('div', { key: 'mt', style: styles.sectionTitle }, `${t('messages')} · ${messages.length}`))
-      if (messages.length === 0) children.push(h('div', { key: 'empty', style: styles.meta }, t('empty')))
-      for (const message of messagesShown) {
-        children.push(h('div', { key: message.id, style: styles.msg },
-          h('div', { style: styles.meta },
-            `${String(message.from).replace(/^session-/, '').slice(0, 8)} → ${String(message.to).replace(/^session-/, '').slice(0, 8)} · ${formatTime(message.ts)} · ${message.status}`),
-          message.replyTo ? h('div', { style: styles.meta }, `↩ ${t('replyTo')} ${String(message.replyTo).slice(0, 14)}`) : null,
-          h('div', { style: styles.msgText }, message.text),
-        ))
-      }
-
-      children.push(h('div', { key: 'st', style: styles.sectionTitle }, `${t('sessions')} · ${sessions.length}`))
-      for (const row of sessionsShown.slice(0, 12)) {
+      // 会话：面板最常用的一块，放在消息之前，自带滚动框
+      const sessionRows = []
+      for (const row of sessionsShown.slice(0, 40)) {
         const active = row.id === target
         // 用 div 而不是 button：button 自带浏览器默认边框，一旦某个 CSS token 没解析出来
         // 就会退回深色描边，看起来像「全被选中」。div + role=button 没有这个问题。
-        children.push(h('div', {
+        sessionRows.push(h('div', {
           key: `s-${row.id}`,
           role: 'button',
           tabIndex: -1,
@@ -570,16 +595,36 @@ window.__ModuleLoader__.load({
           row.unread > 0 ? h('span', { style: styles.badge }, String(row.unread)) : null,
         ))
       }
-      if (sessions.length > 12) {
-        children.push(h('div', { key: 'more', style: styles.meta }, `…还有 ${sessions.length - 12} 个会话`))
+      if (sessionsShown.length > 40) {
+        sessionRows.push(h('div', { key: 'more', style: styles.meta }, `…还有 ${sessionsShown.length - 40} 个（用搜索缩小）`))
       }
+      children.push(h(Section, { key: 'sec-sessions', id: 'sessions', title: t('sessions'), count: sessionsShown.length },
+        h('input', {
+          key: 'search',
+          style: styles.search,
+          value: search,
+          placeholder: t('search'),
+          onChange: (event) => setSearch(event.target.value),
+        }),
+        h('div', { style: styles.scrollBox }, sessionRows)))
 
+      // 消息：默认收起（面板里最长的东西）
+      const messageRows = messages.length === 0
+        ? [h('div', { key: 'empty', style: styles.meta }, t('empty'))]
+        : messagesShown.map((message) => h('div', { key: message.id, style: styles.msg },
+          h('div', { style: styles.meta },
+            `${String(message.from).replace(/^session-/, '').slice(0, 8)} → ${String(message.to).replace(/^session-/, '').slice(0, 8)} · ${formatTime(message.ts)} · ${message.status}`),
+          message.replyTo ? h('div', { style: styles.meta }, `↩ ${t('replyTo')} ${String(message.replyTo).slice(0, 14)}`) : null,
+          h('div', { style: styles.msgText }, message.text),
+        ))
+      children.push(h(Section, { key: 'sec-messages', id: 'messages', title: t('messages'), count: messages.length },
+        h('div', { style: styles.scrollBox }, messageRows)))
+
+      // 审计：默认收起
       if (audit.length > 0) {
-        children.push(h('div', { key: 'at', style: styles.sectionTitle }, t('audit')))
-        for (const row of audit) {
-          children.push(h('div', { key: `a-${row.ts}-${row.action}`, style: styles.meta },
-            `${formatTime(row.ts)} ${row.action} ${row.target ? String(row.target).replace(/^session-/, '').slice(0, 8) : ''}`))
-        }
+        const auditRows = audit.map((row) => h('div', { key: `a-${row.ts}-${row.action}`, style: styles.meta },
+          `${formatTime(row.ts)} ${row.action} ${row.target ? String(row.target).replace(/^session-/, '').slice(0, 8) : ''}`))
+        children.push(h(Section, { key: 'sec-audit', id: 'audit', title: t('audit'), count: audit.length }, auditRows))
       }
 
       return h('div', { style: styles.root }, children)
@@ -620,8 +665,46 @@ window.__ModuleLoader__.load({
         try { fn() } catch { /* 单个订阅者出错不影响其它 */ }
       }
     }
-    function useBusOpen() {
-      const [open, setOpen] = React.useState(busState.open)
+    // ── 可折叠分区 ────────────────────────────────────────────────────────
+    // 面板曾经是"一长条"，消息/审计把会话列表挤到很下面，要滚很久。现在：
+    // 会话常开（自带滚动），消息/审计默认收起，待批/授权只有真有内容才出现。
+    const sectionOpen = { sessions: true, approvals: true, grants: true, messages: false, audit: false }
+    const sectionListeners = new Set()
+    function toggleSection(id) {
+      sectionOpen[id] = !sectionOpen[id]
+      for (const fn of sectionListeners) {
+        try { fn() } catch { /* 单个订阅者出错不影响其它 */ }
+      }
+    }
+    function useSectionOpen(id) {
+      const [open, setOpen] = React.useState(sectionOpen[id] !== false)
+      React.useEffect(() => {
+        const fn = () => setOpen(sectionOpen[id] !== false)
+        sectionListeners.add(fn)
+        return () => { sectionListeners.delete(fn) }
+      }, [id])
+      return open
+    }
+
+    function Section({ id, title, count, children }) {
+      const open = useSectionOpen(id)
+      return h('div', { style: styles.section },
+        h('div', {
+          role: 'button',
+          tabIndex: -1,
+          onClick: () => toggleSection(id),
+          style: { ...styles.sectionHead, ...(open ? styles.sectionHeadOpen : {}) },
+          title: open ? '收起' : '展开',
+        },
+          h('span', { style: styles.chevron }, open ? '▾' : '▸'),
+          h('span', { style: styles.sectionTitleText }, title),
+          h('span', { style: styles.sectionCount }, String(count ?? '')),
+        ),
+        open ? h('div', { style: styles.sectionBody }, children) : null,
+      )
+    }
+
+    function useBusOpen() {      const [open, setOpen] = React.useState(busState.open)
       React.useEffect(() => {
         const fn = () => setOpen(busState.open)
         busState.listeners.add(fn)
