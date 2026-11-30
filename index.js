@@ -2115,6 +2115,8 @@ export function apply(ctx, config) {
         return send(200, {
           ok: true,
           defaultPreset: catalog?.defaultPreset ?? null,
+          sandboxDefaultMode: ctx.get('sandboxPolicy')?.defaultMode ?? null,
+          approvalDefaultPolicy: (() => { try { return ctx.get('approval')?.config?.policy ?? null } catch { return null } })(),
           options: (catalog?.options ?? []).map((option) => ({
             name: option?.name ?? option?.id ?? '',
             label: option?.label ?? '',
