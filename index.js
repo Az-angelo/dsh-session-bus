@@ -681,7 +681,7 @@ export function apply(ctx, config) {
    * sessions_create 的实现：校验 → 限额 → 原生创建 → 模型/标题 → 登记台账 → 投首条任务。
    * @returns 与工具一致的返回体
    */
-  async function createSessionTask({ args, selfId, signal, agent: callerAgent, allowEmpty = false }) {
+  async function createSessionTask({ args, selfId, signal, agent: callerAgent }) {
     if (!createEnabledNow()) {
       return {
         ok: false,
@@ -702,12 +702,9 @@ export function apply(ctx, config) {
     // 工作目录：本版本的 Session 把 cwd 放在 header 上（session.cwd 是 undefined，踩过）
     const selfSession = ctx.sessions.get(selfId)
     const selfCwd = selfSession?.header?.cwd ?? selfSession?.cwd ?? callerAgent?.session?.header?.cwd
-    // allowEmpty：面板里「只建会话、不发第一条消息」用（等价于左侧新建，但立刻落地成真会话）
-    const wantsEmpty = allowEmpty === true && String(args?.prompt ?? '').trim() === ''
-    const check = normalizeCreateRequest(wantsEmpty ? { ...args, prompt: '（空会话）' } : args, { defaultCwd: selfCwd })
+    const check = normalizeCreateRequest(args, { defaultCwd: selfCwd })
     if (check.error) return { ok: false, error: check.error }
     const req = check.value
-    if (wantsEmpty) req.prompt = ''
     const cwd = req.cwd ? resolvePath(req.cwd) : selfCwd
 
     // 能落到已有工作区就挂进去：界面里会归到那个工作区下，而不是散在「无工作区」
@@ -801,24 +798,6 @@ export function apply(ctx, config) {
     store.creates.push({ ts: nowMs(), sessionId, taskId: task.id, by: selfId, preset: req.preset || null })
     saveStore(store)
     audit(selfId, 'create', sessionId, { taskId: task.id, preset: req.preset || null, cwd: cwd ?? null })
-
-    // 空会话：建好就返回，不建任务、不投首条（面板里「只建会话」用这条）
-    if (wantsEmpty) {
-      store.tasks.pop()
-      store.creates[store.creates.length - 1] = { ts: nowMs(), sessionId, taskId: null, by: selfId, preset: req.preset || null, empty: true }
-      saveStore(store)
-      return {
-        ok: true,
-        empty: true,
-        sessionId,
-        title: req.title || '',
-        cwd: cwd ?? null,
-        workspaceId: workspaceId ?? null,
-        usedToday: createsToday(),
-        dailyLimit: dailyLimitNow(),
-        hint: '空会话已建好（真会话，不是草稿）：切过去直接说话就行。',
-      }
-    }
 
     const text = taskPromptText({
       taskId: task.id,
@@ -2278,41 +2257,6 @@ export function apply(ctx, config) {
       }
     },
   }), 'session-bus: set-preset route')
-
-  // 面板里的「新建会话」：走和 sessions_create 完全相同的原生创建路径（不是草稿）
-  ctx.effect(() => ctx.webServer?.register?.({
-    kind: 'exact',
-    path: '/dsh-session-bus/api/create-session',
-    handler: async (req, res) => {
-      const send = (status, body) => {
-        res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-        res.end(JSON.stringify(body))
-      }
-      if (!trusted(req)) return send(403, { ok: false, error: '仅本机页面可用' })
-      const origin = String(req.headers?.origin ?? '')
-      if (origin !== '' && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) {
-        return send(403, { ok: false, error: '跨站请求被拒绝' })
-      }
-      if (req.method !== 'POST') return send(405, { ok: false, error: 'POST only' })
-      try {
-        const chunks = []
-        for await (const chunk of req) chunks.push(chunk)
-        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
-        const from = String(body.from ?? '')
-        if (!from) return send(400, { ok: false, error: '需要 from（发起会话 id）' })
-        const result = await createSessionTask({
-          args: { prompt: String(body.prompt ?? ''), title: String(body.title ?? '') },
-          selfId: from,
-          signal: undefined,
-          agent: ctx.agents.get(from),
-          allowEmpty: true,
-        })
-        return send(result.ok ? 200 : 400, result)
-      } catch (error) {
-        return send(500, { ok: false, error: errorText(error) })
-      }
-    },
-  }), 'session-bus: create-session route')
 
   ctx.effect(() => ctx.webServer?.register?.({
     kind: 'exact',
