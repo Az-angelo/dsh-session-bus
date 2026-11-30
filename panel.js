@@ -17,7 +17,7 @@ window.__ModuleLoader__.load({
     const PANEL_PING_ROUTE = '/dsh-session-bus/api/panel-ping'
     // 改客户端代码时把这里一起改：宿主 /api/state 的 panelVersion 会回显它，
     // 用来确认「Ctrl+R 之后到底加载的是不是新面板」。
-    const PANEL_VERSION = '0.3.3'
+    const PANEL_VERSION = '0.3.4'
 
     /** 往宿主上报一条诊断（用 panel-ping 的 notice 字段，宿主侧 /api/state.panelNotices 可见）。 */
     function reportNotice(text) {
@@ -486,8 +486,13 @@ window.__ModuleLoader__.load({
 
       // 顶部一行：几个关键计数做成 chip + 刷新按钮（不占高度）
       const pendingTotal = sessions.filter((row) => (row.pendingApprovals ?? 0) > 0).length
+      const mode = data?.mode ?? null
+      const modeLabel = mode === null
+        ? ''
+        : `${mode.presetName ?? '自定义'}${mode.sandboxMode ? ` · ${mode.sandboxMode === 'danger-full-access' ? '全权限' : mode.sandboxMode === 'read-only' ? '只读' : '工作区'}` : ''}${mode.approvalPolicy === 'ask' ? ' · 会问' : mode.approvalPolicy === 'never' ? ' · 不问' : ''}`
       children.push(h('div', { key: 'summary', style: styles.summaryRow },
         h('span', { style: styles.chips },
+          modeLabel ? h('span', { key: 'mode', style: { ...styles.chip, color: 'var(--dsw-alias-brand-primary, #4c7dff)' }, title: '当前会话：沙箱 / 审批 / 命中的预设' }, modeLabel) : null,
           h('span', { style: styles.chip }, `${t('unreadTotal')} ${data?.totalUnread ?? 0}`),
           h('span', { style: styles.chip }, `${t('sessions')} ${sessions.length}`),
           pendingTotal > 0 ? h('span', { style: { ...styles.chip, ...styles.warn } }, `⚠ ${pendingTotal}`) : null,

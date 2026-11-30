@@ -1889,6 +1889,23 @@ export function apply(ctx, config) {
           panelPingMinutesAgo: panelPing.at === 0 ? null : Math.floor(Math.max(0, nowMs() - panelPing.at) / 60000),
           panelNotices: panelNotices.slice(-10),
           bridgeSeen,
+          // 当前会话到底处在什么模式：沙箱 + 审批 + 命中的预设名（快关只显示沙箱，容易看不出来）
+          mode: (() => {
+            const live = selfId === undefined ? undefined : ctx.sessions.get(selfId)
+            if (live === undefined) return null
+            let sandboxMode = null
+            try { sandboxMode = ctx.get('sandboxPolicy')?.resolve?.({ session: live })?.mode ?? null } catch { sandboxMode = null }
+            let approvalPolicy = null
+            try { approvalPolicy = ctx.get('approval')?.overrideOf?.(live) ?? ctx.get('approval')?.config?.policy ?? null } catch { approvalPolicy = null }
+            let presetName = null
+            try {
+              const presets = ctx.get('permissionPresets')
+              const key = presets?.current?.(live) ?? null
+              // current() 返回的是键名；再取一次显示名（「全权限 · 照常询问」这种）
+              presetName = key === null ? null : (presets?.optionOf?.(key)?.name ?? key)
+            } catch { presetName = null }
+            return { sandboxMode, approvalPolicy, presetName }
+          })(),
         })
       } catch (error) {
         return send(500, { ok: false, error: error instanceof Error ? error.message : String(error) })
